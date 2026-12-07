@@ -115,13 +115,31 @@ async fn layout_1440x900(page: Arc<Page>, server: Arc<Server>) {
     )
     .await;
     page.until(
-        "history tab rendered",
-        "return document.body.innerText.includes('監査ログ・再試行');",
+        "history tab rendered with gmail routing event",
+        "return document.body.innerText.includes('監査ログ・メール振り分け') && document.body.innerText.includes('クレカ速報') && document.body.innerText.includes('再実行');",
         json!(null),
     )
     .await;
     assert_no_horizontal_overflow(&page, "1440x900 light history").await;
     maybe_capture(&page, "history-1440-light.png").await;
+
+    // Click rerun button on the Gmail routing event and ensure it completes cleanly
+    page.js(
+        "Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '再実行')?.click();",
+        json!(null),
+    )
+    .await;
+    page.until(
+        "gmail event rerun finished",
+        "return Array.from(document.querySelectorAll('button')).some(b => b.textContent.trim() === '再実行' && !b.disabled);",
+        json!(null),
+    )
+    .await;
+
+    page.look("dark", 1440, 900).await;
+    set_theme(&page, "dark").await;
+    assert_no_horizontal_overflow(&page, "1440x900 dark history").await;
+    maybe_capture(&page, "history-1440-dark.png").await;
 }
 
 async fn layout_375x812(page: Arc<Page>, server: Arc<Server>) {
@@ -137,6 +155,20 @@ async fn layout_375x812(page: Arc<Page>, server: Arc<Server>) {
     set_theme(&page, "light").await;
     assert_no_horizontal_overflow(&page, "375x812 light overview").await;
     maybe_capture(&page, "overview-375-light.png").await;
+
+    page.js(
+        "document.getElementById('tab-history').click();",
+        json!(null),
+    )
+    .await;
+    page.until(
+        "history tab rendered at 375px",
+        "return document.body.innerText.includes('クレカ速報');",
+        json!(null),
+    )
+    .await;
+    assert_no_horizontal_overflow(&page, "375x812 light history").await;
+    maybe_capture(&page, "history-375-light.png").await;
 }
 
 async fn layout_320x640_and_keyboard(page: Arc<Page>, server: Arc<Server>) {
@@ -165,6 +197,8 @@ async fn layout_320x640_and_keyboard(page: Arc<Page>, server: Arc<Server>) {
         json!(null),
     )
     .await;
+    assert_no_horizontal_overflow(&page, "320x640 light history").await;
+    maybe_capture(&page, "history-320-light.png").await;
 
     // Open and close shortcut dialog via button + Escape
     page.js(

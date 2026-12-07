@@ -11,8 +11,8 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use crate::{
     config::Config,
     domain::{
-        MoneyLedgerBill, MoneyLedgerHolding, MoneyLedgerImportReport, RunwayReport,
-        ShoeboxDocument, TodoItem,
+        MoneyLedgerAccount, MoneyLedgerBill, MoneyLedgerHolding, MoneyLedgerImportReport,
+        MoneyLedgerTransaction, RunwayReport, ShoeboxDocument, TodoItem,
     },
 };
 
@@ -184,6 +184,91 @@ impl DownstreamClients {
             .send()
             .await
             .map_err(|e| format!("money-ledger market-prices failed: {e}"))?;
+        parse_json_response(resp, "money-ledger").await
+    }
+
+    /// Lists accounts from `money-ledger`.
+    ///
+    /// # Errors
+    /// Returns an error on connection failure or non-2xx response.
+    pub async fn money_ledger_list_accounts(&self) -> Result<Vec<MoneyLedgerAccount>, String> {
+        let base = Self::require_url(self.config.money_ledger_url.as_deref(), "MONEY_LEDGER_URL")?;
+        let resp = self
+            .http
+            .get(format!("{base}/api/accounts"))
+            .send()
+            .await
+            .map_err(|e| format!("money-ledger accounts failed: {e}"))?;
+        parse_json_response(resp, "money-ledger").await
+    }
+
+    /// Upserts a transaction into `money-ledger`.
+    ///
+    /// # Errors
+    /// Returns an error on connection failure or non-2xx response.
+    pub async fn money_ledger_upsert_transaction(&self, payload: &Value) -> Result<Value, String> {
+        let base = Self::require_url(self.config.money_ledger_url.as_deref(), "MONEY_LEDGER_URL")?;
+        let resp = self
+            .http
+            .post(format!("{base}/api/transactions"))
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| format!("money-ledger upsert transaction failed: {e}"))?;
+        parse_json_response(resp, "money-ledger").await
+    }
+
+    /// Lists tentative transactions from `money-ledger`.
+    ///
+    /// # Errors
+    /// Returns an error on connection failure or non-2xx response.
+    pub async fn money_ledger_list_tentative_transactions(
+        &self,
+    ) -> Result<Vec<MoneyLedgerTransaction>, String> {
+        let base = Self::require_url(self.config.money_ledger_url.as_deref(), "MONEY_LEDGER_URL")?;
+        let resp = self
+            .http
+            .get(format!("{base}/api/transactions"))
+            .query(&[("status", "tentative")])
+            .send()
+            .await
+            .map_err(|e| format!("money-ledger list transactions failed: {e}"))?;
+        parse_json_response(resp, "money-ledger").await
+    }
+
+    /// Patches an existing transaction in `money-ledger`.
+    ///
+    /// # Errors
+    /// Returns an error on connection failure or non-2xx response.
+    pub async fn money_ledger_patch_transaction(
+        &self,
+        id: i64,
+        payload: &Value,
+    ) -> Result<Value, String> {
+        let base = Self::require_url(self.config.money_ledger_url.as_deref(), "MONEY_LEDGER_URL")?;
+        let resp = self
+            .http
+            .patch(format!("{base}/api/transactions/{id}"))
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| format!("money-ledger patch transaction failed: {e}"))?;
+        parse_json_response(resp, "money-ledger").await
+    }
+
+    /// Applies a securities holding trade in `money-ledger`.
+    ///
+    /// # Errors
+    /// Returns an error on connection failure or non-2xx response.
+    pub async fn money_ledger_apply_holding_trade(&self, payload: &Value) -> Result<Value, String> {
+        let base = Self::require_url(self.config.money_ledger_url.as_deref(), "MONEY_LEDGER_URL")?;
+        let resp = self
+            .http
+            .post(format!("{base}/api/holdings/trade"))
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| format!("money-ledger holding trade failed: {e}"))?;
         parse_json_response(resp, "money-ledger").await
     }
 

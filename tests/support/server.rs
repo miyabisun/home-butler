@@ -9,6 +9,7 @@ use std::{
 };
 
 use axum::{Json, Router, routing::get};
+use home_butler::db::{NewGmailMessageRecord, Store};
 use serde_json::json;
 
 pub const TRIES: usize = 5;
@@ -66,6 +67,19 @@ fn sample_runway_json() -> serde_json::Value {
 async fn start_mock_downstream() -> String {
     let router = Router::new()
         .route("/api/runway", get(|| async { Json(sample_runway_json()) }))
+        .route(
+            "/api/accounts",
+            get(|| async {
+                Json(json!([
+                    {"id": 1, "name": "生活費口座", "kind": "bank", "institution": "auじぶん銀行"},
+                    {"id": 2, "name": "三井住友カード", "kind": "credit_card", "institution": "三井住友カード"}
+                ]))
+            }),
+        )
+        .route(
+            "/api/transactions",
+            get(|| async { Json(json!([])) }).post(|| async { Json(json!({"id": 101})) }),
+        )
         .route(
             "/api/reconciliation/reviews",
             get(|| async { Json(json!([{"id": 1}])) }),
@@ -139,13 +153,71 @@ impl Server {
     pub async fn start() -> Self {
         let downstream = start_mock_downstream().await;
         let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("home-butler.db");
+        {
+            let store = Store::open(&db_path).unwrap();
+            let ev_id = store
+                .create_event(
+                    "gmail_message",
+                    "gmail",
+                    Some("gmail:msg:e2e-card-1@vpass.ne.jp"),
+                    "クレカ速報登録: Visa加盟店（¥4,980）",
+                    &json!({
+                        "message_id": "e2e-card-1@vpass.ne.jp",
+                        "from": "info@vpass.ne.jp",
+                        "from_domain": "vpass.ne.jp",
+                        "subject": "【三井住友カード】ご利用のお知らせ",
+                        "classification_kind": "card_spend_alert",
+                        "classification_source": "deterministic"
+                    }),
+                    "succeeded",
+                )
+                .unwrap();
+            let aid = store
+                .upsert_action(
+                    ev_id,
+                    "tx:upsert:gmail:msg:e2e-card-1@vpass.ne.jp",
+                    "money_ledger",
+                    "tx_upsert",
+                    &json!({"amount_yen": 4980}),
+                )
+                .unwrap();
+            store
+                .mark_action_succeeded(aid, Some("101"), Some(&json!({"id": 101})))
+                .unwrap();
+            store
+                .save_gmail_message(&NewGmailMessageRecord {
+                    message_id: "e2e-card-1@vpass.ne.jp",
+                    mailbox: "INBOX",
+                    uidvalidity: 1,
+                    uid: 1,
+                    from_address: "info@vpass.ne.jp",
+                    from_domain: "vpass.ne.jp",
+                    subject: "【三井住友カード】ご利用のお知らせ",
+                    received_at: "2026-05-10T01:00:00Z",
+                    body_text: "ご利用日: 2026/05/10\nご利用先: Visa加盟店\nご利用金額: 4,980円",
+                    attachments_json: &json!([]),
+                    classification_kind: "card_spend_alert",
+                    classification_source: "deterministic",
+                    classification_json: &json!({}),
+                    event_id: Some(ev_id),
+                })
+                .unwrap();
+            store
+                .flag_stale_account_with_kind(
+                    "auじぶん銀行",
+                    "stale_balance",
+                    "【auじぶん銀行】入金のお知らせ（金額伏せ字）",
+                )
+                .unwrap();
+        }
         let log = dir.path().join("server.log");
         for _ in 0..TRIES {
             let port = free_port();
             let mut child = Command::new(env!("CARGO_BIN_EXE_home-butler"))
                 .current_dir(dir.path())
                 .env("PORT", port.to_string())
-                .env("DB_PATH", dir.path().join("home-butler.db"))
+                .env("DB_PATH", &db_path)
                 .env("MONEY_LEDGER_URL", &downstream)
                 .env("TODO_LIST_URL", &downstream)
                 .env("SHOEBOX_URL", &downstream)

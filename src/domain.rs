@@ -205,6 +205,35 @@ pub struct MoneyLedgerBill {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MoneyLedgerAccount {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub institution: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MoneyLedgerTransaction {
+    pub id: i64,
+    pub account_id: i64,
+    pub occurred_on: String,
+    pub kind: String,
+    pub amount_yen: i64,
+    pub status: String,
+    #[serde(default)]
+    pub merchant: String,
+    #[serde(default)]
+    pub memo: Option<String>,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub external_key: Option<String>,
+    #[serde(default)]
+    pub evidence_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MoneyLedgerHolding {
     pub id: i64,
     pub account_id: i64,
@@ -309,9 +338,15 @@ pub struct TodoItem {
     pub body: String,
 }
 
+fn default_stale_flag_kind() -> String {
+    "stale_balance".to_owned()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StaleAccount {
     pub account_key: String,
+    #[serde(default = "default_stale_flag_kind")]
+    pub flag_kind: String,
     pub reason: String,
     pub flagged_at: String,
 }
@@ -403,16 +438,26 @@ pub fn evaluate_moneytree_sync_reminder<S: std::hash::BuildHasher>(
         }
     }
 
+    for stale in stale_accounts {
+        if stale.flag_kind == "unconfirmed_bill" {
+            reasons.push(format!(
+                "{} の金額伏せ字の請求確定通知が届いています（{}）。Moneytree で金額を確認してください。",
+                stale.account_key, stale.reason
+            ));
+        }
+    }
+
     let today = now.date();
     for bank in &runway.bank_runways {
         let is_stale = stale_accounts.iter().any(|s| {
-            s.account_key == "*"
-                || s.account_key.eq_ignore_ascii_case(&bank.account_name)
-                || s.account_key == bank.account_id.to_string()
-                || bank
-                    .institution
-                    .as_deref()
-                    .is_some_and(|inst| s.account_key.eq_ignore_ascii_case(inst))
+            s.flag_kind != "unconfirmed_bill"
+                && (s.account_key == "*"
+                    || s.account_key.eq_ignore_ascii_case(&bank.account_name)
+                    || s.account_key == bank.account_id.to_string()
+                    || bank
+                        .institution
+                        .as_deref()
+                        .is_some_and(|inst| s.account_key.eq_ignore_ascii_case(inst)))
         });
 
         for ev in &bank.events {
@@ -832,12 +877,35 @@ mod tests {
         bills.insert(10, "2026-05-01T00:00:00Z".to_owned());
         let stale = vec![StaleAccount {
             account_key: "メイン銀行".to_owned(),
+            flag_kind: "stale_balance".to_owned(),
             reason: "amount-unknown notification".to_owned(),
             flagged_at: "2026-05-09T12:00:00Z".to_owned(),
         }];
         assert!(
             evaluate_moneytree_sync_reminder(&base_runway, &bills, &stale, now, 14, 5).is_some(),
             "stale_balance flag on upcoming debit account must trigger reminder"
+        );
+
+        // Unconfirmed bill (amount masked) triggers even with no upcoming debit in bank_runways
+        let mut no_events_runway = base_runway.clone();
+        no_events_runway.bank_runways.clear();
+        let unconfirmed = vec![StaleAccount {
+            account_key: "三井住友カード".to_owned(),
+            flag_kind: "unconfirmed_bill".to_owned(),
+            reason: "請求確定メール（金額伏せ字）".to_owned(),
+            flagged_at: "2026-05-09T12:00:00Z".to_owned(),
+        }];
+        assert!(
+            evaluate_moneytree_sync_reminder(
+                &no_events_runway,
+                &HashMap::new(),
+                &unconfirmed,
+                now,
+                14,
+                5
+            )
+            .is_some(),
+            "unconfirmed_bill flag must trigger Moneytree sync reminder"
         );
 
         // Over 14 days elapsed -> triggers even with no upcoming debit

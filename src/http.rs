@@ -56,10 +56,12 @@ pub fn api_router(state: AppState) -> Router {
         .route("/ingest/notification", post(ingest_notification))
         .route("/reconcile/check", post(reconcile_check))
         .route("/sync/shoebox", post(sync_shoebox))
+        .route("/sync/gmail", post(sync_gmail))
         .route("/sync/market-prices", post(sync_market_prices))
         .route("/events", get(list_events))
         .route("/events/{id}", get(get_event))
         .route("/events/{id}/retry", post(retry_event))
+        .route("/events/{id}/rerun", post(rerun_event))
         .fallback(api_not_found)
         .with_state(state)
 }
@@ -165,6 +167,11 @@ async fn sync_shoebox(State(orch): State<AppState>) -> Result<Json<Value>, Error
     Ok(Json(json!(res)))
 }
 
+async fn sync_gmail(State(orch): State<AppState>) -> Result<Json<Value>, Error> {
+    let res = orch.sync_gmail().await?;
+    Ok(Json(json!(res)))
+}
+
 async fn sync_market_prices(State(orch): State<AppState>) -> Result<Json<Value>, Error> {
     let res = orch.sync_market_prices().await?;
     Ok(Json(json!(res)))
@@ -192,5 +199,13 @@ async fn retry_event(
     Path(id): Path<i64>,
 ) -> Result<Json<Value>, Error> {
     let item = orch.retry_event(id).await?;
+    Ok(Json(json!(item)))
+}
+
+async fn rerun_event(
+    State(orch): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, Error> {
+    let item = orch.rerun_event(id).await?;
     Ok(Json(json!(item)))
 }

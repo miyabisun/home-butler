@@ -131,6 +131,11 @@
       {#if dashboard.moneytree_sync_pending}
         ・<span class="badge badge-accent">突合催促あり</span>
       {/if}
+      {#if dashboard.stale_accounts.length > 0}
+        ・<span class="badge badge-danger"
+          >要残高確認 {dashboard.stale_accounts.length} 件</span
+        >
+      {/if}
     </p>
   </article>
 
@@ -256,6 +261,29 @@
           </li>
         {/each}
       </ul>
+    {/if}
+    {#if dashboard.stale_accounts.length > 0}
+      <div style="margin-top: var(--sp-3)">
+        <p class="kpi-label">残高要確認・未確定請求</p>
+        <ul class="item-list">
+          {#each dashboard.stale_accounts as stale (stale.account_key)}
+            <li class="item-row">
+              <div class="item-row-head">
+                <span class="item-title">{stale.account_key}</span>
+                <span class="badge badge-accent">
+                  {stale.flag_kind === "unconfirmed_bill"
+                    ? "未確定請求"
+                    : "残高要確認"}
+                </span>
+              </div>
+              <div class="item-meta tabular-nums">
+                <span>{stale.reason}</span>
+                <span>{formatDateShort(stale.flagged_at)}</span>
+              </div>
+            </li>
+          {/each}
+        </ul>
+      </div>
     {/if}
   </section>
 

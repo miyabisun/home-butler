@@ -88,6 +88,13 @@ impl HomeButlerMcp {
         answer(self.orch.sync_shoebox().await.map(to_value))
     }
 
+    #[tool(
+        description = "Poll Gmail via IMAP, classify new messages, and route to money-ledger, shoebox, and todo-list."
+    )]
+    async fn gmail_sync(&self, Parameters(_): Parameters<EmptyArgs>) -> CallToolResult {
+        answer(self.orch.sync_gmail().await.map(to_value))
+    }
+
     #[tool(description = "Fetch public market prices for holdings and update money-ledger.")]
     async fn market_prices_sync(&self, Parameters(_): Parameters<EmptyArgs>) -> CallToolResult {
         answer(self.orch.sync_market_prices().await.map(to_value))
@@ -106,6 +113,13 @@ impl HomeButlerMcp {
     #[tool(description = "Retry only incomplete downstream actions for an orchestration event.")]
     async fn event_retry(&self, Parameters(args): Parameters<EventIdArgs>) -> CallToolResult {
         answer(self.orch.retry_event(args.id).await.map(to_value))
+    }
+
+    #[tool(
+        description = "Re-run classification and downstream routing for a previously ingested Gmail event."
+    )]
+    async fn event_rerun(&self, Parameters(args): Parameters<EventIdArgs>) -> CallToolResult {
+        answer(self.orch.rerun_event(args.id).await.map(to_value))
     }
 
     #[tool(

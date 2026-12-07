@@ -22,7 +22,9 @@ use crate::{
         is_amount_unknown_bank_notification, plan_shoebox_document_actions, plan_shortfall_sync,
         sha256_hex,
     },
+    email_classifier::{LlmClassifier, OpenAiLlmClassifier},
     error::Error,
+    gmail::{GmailFetcher, ImapGmailFetcher},
 };
 
 pub type Clock = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
@@ -32,6 +34,8 @@ pub struct Orchestrator {
     store: Arc<Store>,
     clients: DownstreamClients,
     quotes: Arc<dyn MarketQuoteProvider>,
+    gmail: Option<Arc<dyn GmailFetcher>>,
+    llm: Option<Arc<dyn LlmClassifier>>,
     clock: Clock,
 }
 
@@ -129,6 +133,7 @@ pub struct DashboardRunway {
 #[derive(Debug, Clone, Serialize)]
 pub struct DashboardResponse {
     pub service_health: ServiceHealth,
+    pub gmail_enabled: bool,
     pub runway: Option<DashboardRunway>,
     pub review_count: Option<usize>,
     pub open_todos: Vec<TodoItem>,
@@ -161,13 +166,38 @@ impl Orchestrator {
         quotes: Arc<dyn MarketQuoteProvider>,
         clock: Clock,
     ) -> Result<Self, String> {
+        let gmail: Option<Arc<dyn GmailFetcher>> =
+            match (config.gmail_user.clone(), config.gmail_app_password.clone()) {
+                (Some(user), Some(pass)) => Some(Arc::new(ImapGmailFetcher::new_tls(
+                    config.gmail_imap_host.clone(),
+                    user,
+                    pass,
+                ))),
+                _ => None,
+            };
+        let llm: Option<Arc<dyn LlmClassifier>> = OpenAiLlmClassifier::from_config(&config)?
+            .map(|c| Arc::new(c) as Arc<dyn LlmClassifier>);
         let clients = DownstreamClients::new(config)?;
         Ok(Self {
             store,
             clients,
             quotes,
+            gmail,
+            llm,
             clock,
         })
+    }
+
+    #[must_use]
+    pub fn with_gmail_fetcher(mut self, fetcher: Arc<dyn GmailFetcher>) -> Self {
+        self.gmail = Some(fetcher);
+        self
+    }
+
+    #[must_use]
+    pub fn with_llm_classifier(mut self, classifier: Arc<dyn LlmClassifier>) -> Self {
+        self.llm = Some(classifier);
+        self
     }
 
     #[must_use]
@@ -178,6 +208,58 @@ impl Orchestrator {
     #[must_use]
     pub fn config(&self) -> &Config {
         self.clients.config()
+    }
+
+    pub(crate) fn clients(&self) -> &DownstreamClients {
+        &self.clients
+    }
+
+    pub(crate) fn gmail_fetcher(&self) -> Option<&Arc<dyn GmailFetcher>> {
+        self.gmail.as_ref()
+    }
+
+    pub(crate) fn llm_classifier(&self) -> Option<&Arc<dyn LlmClassifier>> {
+        self.llm.as_ref()
+    }
+
+    pub(crate) fn now_utc(&self) -> OffsetDateTime {
+        (self.clock)()
+    }
+
+    pub(crate) async fn execute_planned_actions_pub(
+        &self,
+        event_id: i64,
+        planned: &[PlannedAction],
+    ) -> Result<(usize, usize), Error> {
+        self.execute_planned_actions(event_id, planned).await
+    }
+
+    pub(crate) async fn finish_moneytree_post_import_pub(
+        &self,
+        event_id: i64,
+    ) -> Result<(bool, Option<RunwaySyncSummary>, bool), Error> {
+        self.finish_moneytree_post_import(event_id).await
+    }
+
+    pub(crate) async fn sync_runway_into_event_pub(
+        &self,
+        event_id: i64,
+    ) -> Result<RunwaySyncSummary, String> {
+        self.sync_runway_into_event(event_id).await
+    }
+
+    pub(crate) async fn maybe_issue_sync_reminder_for_event(
+        &self,
+        event_id: i64,
+    ) -> Result<(bool, Option<String>, bool), Error> {
+        if self.config().money_ledger_url.is_none() || self.config().todo_list_url.is_none() {
+            return Ok((false, None, false));
+        }
+        let Ok(runway) = self.clients.money_ledger_get_runway().await else {
+            return Ok((false, None, false));
+        };
+        self.maybe_issue_sync_reminder(event_id, &runway, self.now())
+            .await
     }
 
     fn now(&self) -> OffsetDateTime {
@@ -1080,6 +1162,7 @@ impl Orchestrator {
                 todo_list: todo_health,
                 shoebox: shoebox_health,
             },
+            gmail_enabled: self.gmail.is_some(),
             runway,
             review_count,
             open_todos,
@@ -1184,6 +1267,58 @@ impl Orchestrator {
                 let val = serde_json::to_value(&summary).unwrap_or(Value::Null);
                 self.store
                     .mark_action_succeeded(action.id, None, Some(&val))
+                    .map_err(|e| e.to_string())
+            }
+            "tx_upsert" | "tx_enrich" | "holding_trade" => {
+                self.execute_gmail_stored_action(action).await
+            }
+            other => Err(format!(
+                "action type '{other}' cannot be automatically retried"
+            )),
+        }
+    }
+
+    async fn execute_gmail_stored_action(&self, action: &EventAction) -> Result<(), String> {
+        match action.action_type.as_str() {
+            "tx_upsert" => {
+                let resp = self
+                    .clients
+                    .money_ledger_upsert_transaction(&action.request_json)
+                    .await?;
+                let remote = resp
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .map(|n| n.to_string());
+                self.store
+                    .mark_action_succeeded(action.id, remote.as_deref(), Some(&resp))
+                    .map_err(|e| e.to_string())
+            }
+            "tx_enrich" => {
+                let tx_id = action
+                    .request_json
+                    .get("transaction_id")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| "missing transaction_id in tx_enrich action".to_owned())?;
+                let patch = action
+                    .request_json
+                    .get("patch")
+                    .ok_or_else(|| "missing patch in tx_enrich action".to_owned())?;
+                let resp = self
+                    .clients
+                    .money_ledger_patch_transaction(tx_id, patch)
+                    .await?;
+                self.store
+                    .mark_action_succeeded(action.id, Some(&tx_id.to_string()), Some(&resp))
+                    .map_err(|e| e.to_string())
+            }
+            "holding_trade" => {
+                let resp = self
+                    .clients
+                    .money_ledger_apply_holding_trade(&action.request_json)
+                    .await?;
+                let remote = action.request_json.get("symbol").and_then(Value::as_str);
+                self.store
+                    .mark_action_succeeded(action.id, remote, Some(&resp))
                     .map_err(|e| e.to_string())
             }
             other => Err(format!(

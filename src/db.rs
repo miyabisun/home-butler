@@ -14,7 +14,54 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{domain::StaleAccount, error::Error};
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GmailCursor {
+    pub mailbox: String,
+    pub uidvalidity: u32,
+    pub last_uid: u32,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredGmailMessage {
+    pub id: i64,
+    pub message_id: String,
+    pub mailbox: String,
+    pub uidvalidity: u32,
+    pub uid: u32,
+    pub from_address: String,
+    pub from_domain: String,
+    pub subject: String,
+    pub received_at: String,
+    pub body_text: String,
+    pub attachments_json: Value,
+    pub classification_kind: String,
+    pub classification_source: String,
+    pub classification_json: Value,
+    pub event_id: Option<i64>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewGmailMessageRecord<'a> {
+    pub message_id: &'a str,
+    pub mailbox: &'a str,
+    pub uidvalidity: u32,
+    pub uid: u32,
+    pub from_address: &'a str,
+    pub from_domain: &'a str,
+    pub subject: &'a str,
+    pub received_at: &'a str,
+    pub body_text: &'a str,
+    pub attachments_json: &'a Value,
+    pub classification_kind: &'a str,
+    pub classification_source: &'a str,
+    pub classification_json: &'a Value,
+    pub event_id: Option<i64>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IngestEvent {
@@ -170,6 +217,22 @@ impl Store {
                 params![status, now, event_id],
             )?;
         }
+        Ok(())
+    }
+
+    /// Updates an event's JSON payload.
+    ///
+    /// # Errors
+    /// Returns a DB error on failure.
+    pub fn update_event_payload(&self, event_id: i64, payload: &Value) -> Result<(), Error> {
+        let now = now_iso();
+        let payload_str = serde_json::to_string(payload)
+            .map_err(|e| Error::Internal(format!("serialize event payload: {e}")))?;
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE ingest_events SET payload_json = ?1, updated_at = ?2 WHERE id = ?3",
+            params![payload_str, now, event_id],
+        )?;
         Ok(())
     }
 
@@ -400,16 +463,30 @@ impl Store {
     /// # Errors
     /// Returns a DB error on failure.
     pub fn flag_stale_account(&self, account_key: &str, reason: &str) -> Result<(), Error> {
+        self.flag_stale_account_with_kind(account_key, "stale_balance", reason)
+    }
+
+    /// Flags an account with an explicit `flag_kind` (`stale_balance` or `unconfirmed_bill`).
+    ///
+    /// # Errors
+    /// Returns a DB error on failure.
+    pub fn flag_stale_account_with_kind(
+        &self,
+        account_key: &str,
+        flag_kind: &str,
+        reason: &str,
+    ) -> Result<(), Error> {
         let now = now_iso();
         let conn = self.lock();
         conn.execute(
-            "INSERT INTO stale_accounts (account_key, reason, flagged_at, cleared_at)
-             VALUES (?1, ?2, ?3, NULL)
+            "INSERT INTO stale_accounts (account_key, flag_kind, reason, flagged_at, cleared_at)
+             VALUES (?1, ?2, ?3, ?4, NULL)
              ON CONFLICT(account_key) DO UPDATE SET
+               flag_kind = excluded.flag_kind,
                reason = excluded.reason,
                flagged_at = excluded.flagged_at,
                cleared_at = NULL",
-            params![account_key, reason, now],
+            params![account_key, flag_kind, reason, now],
         )?;
         Ok(())
     }
@@ -435,18 +512,180 @@ impl Store {
     pub fn list_stale_accounts(&self) -> Result<Vec<StaleAccount>, Error> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT account_key, reason, flagged_at FROM stale_accounts WHERE cleared_at IS NULL ORDER BY account_key",
+            "SELECT account_key, flag_kind, reason, flagged_at FROM stale_accounts WHERE cleared_at IS NULL ORDER BY account_key",
         )?;
         let rows = stmt
             .query_map([], |r| {
                 Ok(StaleAccount {
                     account_key: r.get(0)?,
-                    reason: r.get(1)?,
-                    flagged_at: r.get(2)?,
+                    flag_kind: r.get(1)?,
+                    reason: r.get(2)?,
+                    flagged_at: r.get(3)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// Gets the saved IMAP UID cursor for a mailbox.
+    ///
+    /// # Errors
+    /// Returns a DB error on failure.
+    pub fn get_gmail_cursor(&self, mailbox: &str) -> Result<Option<GmailCursor>, Error> {
+        let conn = self.lock();
+        let row = conn
+            .query_row(
+                "SELECT mailbox, uidvalidity, last_uid, updated_at FROM gmail_cursors WHERE mailbox = ?1",
+                params![mailbox],
+                |r| {
+                    let uv: i64 = r.get(1)?;
+                    let uid: i64 = r.get(2)?;
+                    Ok(GmailCursor {
+                        mailbox: r.get(0)?,
+                        uidvalidity: u32::try_from(uv).unwrap_or(0),
+                        last_uid: u32::try_from(uid).unwrap_or(0),
+                        updated_at: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Upserts the IMAP UID cursor for a mailbox.
+    ///
+    /// # Errors
+    /// Returns a DB error on failure.
+    pub fn set_gmail_cursor(
+        &self,
+        mailbox: &str,
+        uidvalidity: u32,
+        last_uid: u32,
+    ) -> Result<(), Error> {
+        let now = now_iso();
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO gmail_cursors (mailbox, uidvalidity, last_uid, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(mailbox) DO UPDATE SET
+               uidvalidity = excluded.uidvalidity,
+               last_uid = excluded.last_uid,
+               updated_at = excluded.updated_at",
+            params![mailbox, i64::from(uidvalidity), i64::from(last_uid), now],
+        )?;
+        Ok(())
+    }
+
+    /// Returns true if a Gmail `Message-ID` has already been ingested.
+    ///
+    /// # Errors
+    /// Returns a DB error on failure.
+    pub fn has_gmail_message_id(&self, message_id: &str) -> Result<bool, Error> {
+        let conn = self.lock();
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM gmail_messages WHERE message_id = ?1",
+                params![message_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Inserts or updates a processed Gmail message record.
+    ///
+    /// # Errors
+    /// Returns a DB error on failure.
+    pub fn save_gmail_message(&self, rec: &NewGmailMessageRecord<'_>) -> Result<i64, Error> {
+        let now = now_iso();
+        let att_str = serde_json::to_string(rec.attachments_json)
+            .map_err(|e| Error::Internal(format!("serialize gmail attachments: {e}")))?;
+        let cls_str = serde_json::to_string(rec.classification_json)
+            .map_err(|e| Error::Internal(format!("serialize gmail classification: {e}")))?;
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO gmail_messages (
+                message_id, mailbox, uidvalidity, uid, from_address, from_domain, subject,
+                received_at, body_text, attachments_json, classification_kind,
+                classification_source, classification_json, event_id, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+             ON CONFLICT(message_id) DO UPDATE SET
+                classification_kind = excluded.classification_kind,
+                classification_source = excluded.classification_source,
+                classification_json = excluded.classification_json,
+                event_id = COALESCE(excluded.event_id, gmail_messages.event_id),
+                updated_at = excluded.updated_at",
+            params![
+                rec.message_id,
+                rec.mailbox,
+                i64::from(rec.uidvalidity),
+                i64::from(rec.uid),
+                rec.from_address,
+                rec.from_domain,
+                rec.subject,
+                rec.received_at,
+                rec.body_text,
+                att_str,
+                rec.classification_kind,
+                rec.classification_source,
+                cls_str,
+                rec.event_id,
+                now,
+                now
+            ],
+        )?;
+        let id: i64 = conn.query_row(
+            "SELECT id FROM gmail_messages WHERE message_id = ?1",
+            params![rec.message_id],
+            |r| r.get(0),
+        )?;
+        Ok(id)
+    }
+
+    /// Loads a stored Gmail message by its associated audit `event_id`.
+    ///
+    /// # Errors
+    /// Returns a DB error on failure.
+    pub fn get_gmail_message_by_event_id(
+        &self,
+        event_id: i64,
+    ) -> Result<Option<StoredGmailMessage>, Error> {
+        let conn = self.lock();
+        let row = conn
+            .query_row(
+                "SELECT id, message_id, mailbox, uidvalidity, uid, from_address, from_domain,
+                        subject, received_at, body_text, attachments_json, classification_kind,
+                        classification_source, classification_json, event_id, created_at, updated_at
+                 FROM gmail_messages WHERE event_id = ?1",
+                params![event_id],
+                |r| {
+                    let uv: i64 = r.get(3)?;
+                    let uid: i64 = r.get(4)?;
+                    let att_raw: String = r.get(10)?;
+                    let cls_raw: String = r.get(13)?;
+                    Ok(StoredGmailMessage {
+                        id: r.get(0)?,
+                        message_id: r.get(1)?,
+                        mailbox: r.get(2)?,
+                        uidvalidity: u32::try_from(uv).unwrap_or(0),
+                        uid: u32::try_from(uid).unwrap_or(0),
+                        from_address: r.get(5)?,
+                        from_domain: r.get(6)?,
+                        subject: r.get(7)?,
+                        received_at: r.get(8)?,
+                        body_text: r.get(9)?,
+                        attachments_json: serde_json::from_str(&att_raw).unwrap_or(Value::Null),
+                        classification_kind: r.get(11)?,
+                        classification_source: r.get(12)?,
+                        classification_json: serde_json::from_str(&cls_raw).unwrap_or(Value::Null),
+                        event_id: r.get(14)?,
+                        created_at: r.get(15)?,
+                        updated_at: r.get(16)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
     }
 }
 
@@ -525,6 +764,41 @@ fn migrate(conn: &Connection) -> Result<(), Error> {
             );
 
             PRAGMA user_version = 1;",
+        )?;
+    }
+    if version < 2 {
+        conn.execute_batch(
+            "ALTER TABLE stale_accounts ADD COLUMN flag_kind TEXT NOT NULL DEFAULT 'stale_balance';
+
+            CREATE TABLE IF NOT EXISTS gmail_cursors (
+                mailbox TEXT PRIMARY KEY,
+                uidvalidity INTEGER NOT NULL,
+                last_uid INTEGER NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS gmail_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                message_id TEXT NOT NULL UNIQUE,
+                mailbox TEXT NOT NULL,
+                uidvalidity INTEGER NOT NULL,
+                uid INTEGER NOT NULL,
+                from_address TEXT NOT NULL,
+                from_domain TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                received_at TEXT NOT NULL,
+                body_text TEXT NOT NULL,
+                attachments_json TEXT NOT NULL,
+                classification_kind TEXT NOT NULL,
+                classification_source TEXT NOT NULL,
+                classification_json TEXT NOT NULL,
+                event_id INTEGER REFERENCES ingest_events(id) ON DELETE SET NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_gmail_messages_event_id ON gmail_messages(event_id);
+
+            PRAGMA user_version = 2;",
         )?;
     }
     Ok(())

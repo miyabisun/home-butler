@@ -4,7 +4,11 @@ pub mod clients;
 pub mod config;
 pub mod db;
 pub mod domain;
+pub mod email_classifier;
+pub mod email_parse;
 pub mod error;
+pub mod gmail;
+pub mod gmail_router;
 pub mod http;
 pub mod mcp;
 pub mod orchestrator;
@@ -56,7 +60,7 @@ pub fn spawn_background_workers(orch: Orchestrator) {
         }
     });
 
-    let market_orch = orch;
+    let market_orch = orch.clone();
     let market_interval = market_orch.config().market_sync_interval;
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(market_interval);
@@ -71,6 +75,22 @@ pub fn spawn_background_workers(orch: Orchestrator) {
             }
         }
     });
+
+    if orch.config().gmail_enabled() {
+        let gmail_orch = orch;
+        let gmail_interval = gmail_orch.config().gmail_poll_interval;
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(gmail_interval);
+            loop {
+                ticker.tick().await;
+                if let Err(err) = gmail_orch.sync_gmail().await {
+                    warn!(error = %err, "scheduled gmail sync failed");
+                }
+            }
+        });
+    } else {
+        tracing::info!("gmail worker disabled (GMAIL_USER or GMAIL_APP_PASSWORD not set)");
+    }
 }
 
 async fn ui(uri: Uri) -> Response {

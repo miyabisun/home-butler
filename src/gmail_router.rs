@@ -1,0 +1,1059 @@
+//! Gmail synchronization, attachment intake, email routing, and idempotent re-execution.
+
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::{
+    db::{EventWithActions, NewGmailMessageRecord},
+    domain::{
+        DetectedFileKind, MoneyLedgerAccount, MoneyLedgerTransaction, TargetService,
+        detect_file_kind, format_yen, parse_date_prefix, plan_shoebox_document_actions, sha256_hex,
+    },
+    email_classifier::{
+        ClassificationSource, EmailClassification, classify_deterministic, validate_classification,
+    },
+    email_parse::{EmailAttachment, ParsedEmail, parse_rfc822_email},
+    error::Error,
+    orchestrator::Orchestrator,
+};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GmailSyncResponse {
+    pub enabled: bool,
+    pub mailbox: String,
+    pub uidvalidity: Option<u32>,
+    pub last_uid: Option<u32>,
+    pub fetched: usize,
+    pub processed: usize,
+    pub deduplicated: usize,
+    pub failed: usize,
+    pub event_ids: Vec<i64>,
+}
+
+/// Returns true if a transaction merchant name is empty or generic (eligible for EC receipt enrichment).
+#[must_use]
+pub fn is_generic_or_blank_merchant(merchant: &str) -> bool {
+    let trimmed = merchant.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    trimmed.contains("加盟店")
+        || trimmed.contains("カード利用")
+        || trimmed.contains("クレジット利用")
+        || trimmed.contains("不明")
+        || lower == "visa"
+        || lower == "mastercard"
+        || lower == "jcb"
+        || lower == "unknown"
+}
+
+/// Finds a tentative card transaction within ±24h (±1 day) with the exact same yen amount
+/// and a blank or generic merchant name.
+#[must_use]
+pub fn find_matching_tentative_card_tx<'a>(
+    transactions: &'a [MoneyLedgerTransaction],
+    amount_yen: i64,
+    ordered_on: &str,
+) -> Option<&'a MoneyLedgerTransaction> {
+    let order_date = parse_date_prefix(ordered_on)?;
+    let mut best: Option<(i64, &'a MoneyLedgerTransaction)> = None;
+    for tx in transactions {
+        if !tx.status.eq_ignore_ascii_case("tentative")
+            || tx.amount_yen != amount_yen
+            || !is_generic_or_blank_merchant(&tx.merchant)
+        {
+            continue;
+        }
+        let Some(tx_date) = parse_date_prefix(&tx.occurred_on) else {
+            continue;
+        };
+        let diff_days = (tx_date - order_date).whole_days().abs();
+        if diff_days > 1 {
+            continue;
+        }
+        match best {
+            None => best = Some((diff_days, tx)),
+            Some((best_diff, best_tx)) => {
+                if diff_days < best_diff || (diff_days == best_diff && tx.id > best_tx.id) {
+                    best = Some((diff_days, tx));
+                }
+            }
+        }
+    }
+    best.map(|(_, tx)| tx)
+}
+
+/// Resolves an account ID from `money-ledger` accounts matching `kind` and optional `hint`.
+#[must_use]
+pub fn resolve_account_id(
+    accounts: &[MoneyLedgerAccount],
+    kind: &str,
+    hint: Option<&str>,
+) -> Option<i64> {
+    let matching_kind: Vec<&MoneyLedgerAccount> = accounts
+        .iter()
+        .filter(|a| a.kind.eq_ignore_ascii_case(kind))
+        .collect();
+    if let Some(h) = hint.map(str::trim).filter(|s| !s.is_empty()) {
+        let h_lower = h.to_ascii_lowercase();
+        if let Some(acc) = matching_kind.iter().find(|a| {
+            a.name.to_ascii_lowercase().contains(&h_lower)
+                || h_lower.contains(&a.name.to_ascii_lowercase())
+                || a.institution.as_deref().is_some_and(|i| {
+                    i.to_ascii_lowercase().contains(&h_lower)
+                        || h_lower.contains(&i.to_ascii_lowercase())
+                })
+        }) {
+            return Some(acc.id);
+        }
+    }
+    matching_kind.first().map(|a| a.id)
+}
+
+impl Orchestrator {
+    /// Polls Gmail via the configured `GmailFetcher`, deduplicates by `Message-ID`,
+    /// routes attachments and bodies to downstream services, and persists UID cursors.
+    ///
+    /// # Errors
+    /// Returns `Error::Downstream` if IMAP fetch fails.
+    pub async fn sync_gmail(&self) -> Result<GmailSyncResponse, Error> {
+        let mailbox = self.config().gmail_mailbox.clone();
+        let Some(imap) = self.gmail_fetcher() else {
+            return Ok(GmailSyncResponse {
+                enabled: false,
+                mailbox,
+                uidvalidity: None,
+                last_uid: None,
+                fetched: 0,
+                processed: 0,
+                deduplicated: 0,
+                failed: 0,
+                event_ids: Vec::new(),
+            });
+        };
+
+        let cursor = self.store().get_gmail_cursor(&mailbox)?;
+        let (last_uv, last_uid) = cursor
+            .as_ref()
+            .map_or((None, 0), |c| (Some(c.uidvalidity), c.last_uid));
+
+        let batch = imap
+            .fetch_since(&mailbox, last_uv, last_uid)
+            .await
+            .map_err(Error::Downstream)?;
+
+        let mut processed = 0usize;
+        let mut deduplicated = 0usize;
+        let mut failed = 0usize;
+        let mut event_ids = Vec::new();
+        let mut max_uid = if last_uv == Some(batch.uidvalidity) {
+            last_uid
+        } else {
+            0
+        };
+
+        for raw_msg in &batch.messages {
+            let parsed = parse_rfc822_email(
+                &raw_msg.raw_rfc822,
+                &batch.mailbox,
+                batch.uidvalidity,
+                raw_msg.uid,
+                self.now_utc(),
+            );
+
+            if self.store().has_gmail_message_id(&parsed.message_id)? {
+                deduplicated += 1;
+                if raw_msg.uid > max_uid {
+                    max_uid = raw_msg.uid;
+                    self.store()
+                        .set_gmail_cursor(&batch.mailbox, batch.uidvalidity, max_uid)?;
+                }
+                continue;
+            }
+
+            let ev = self.process_parsed_email(&parsed, None).await?;
+            if ev.event.status != "succeeded" {
+                failed += 1;
+            }
+            event_ids.push(ev.event.id);
+            processed += 1;
+
+            if raw_msg.uid > max_uid {
+                max_uid = raw_msg.uid;
+                self.store()
+                    .set_gmail_cursor(&batch.mailbox, batch.uidvalidity, max_uid)?;
+            }
+        }
+
+        if cursor.is_none() || last_uv != Some(batch.uidvalidity) {
+            self.store()
+                .set_gmail_cursor(&batch.mailbox, batch.uidvalidity, max_uid)?;
+        }
+
+        Ok(GmailSyncResponse {
+            enabled: true,
+            mailbox: batch.mailbox,
+            uidvalidity: Some(batch.uidvalidity),
+            last_uid: Some(max_uid),
+            fetched: batch.messages.len(),
+            processed,
+            deduplicated,
+            failed,
+            event_ids,
+        })
+    }
+
+    /// Re-runs classification and downstream routing for a previously ingested Gmail event,
+    /// or falls back to `retry_event` for non-Gmail events.
+    ///
+    /// # Errors
+    /// Returns `Error::NotFound` if the event does not exist.
+    pub async fn rerun_event(&self, event_id: i64) -> Result<EventWithActions, Error> {
+        let Some(stored) = self.store().get_gmail_message_by_event_id(event_id)? else {
+            return self.retry_event(event_id).await;
+        };
+
+        let parsed = ParsedEmail {
+            mailbox: stored.mailbox,
+            uidvalidity: stored.uidvalidity,
+            uid: stored.uid,
+            message_id: stored.message_id,
+            from_raw: stored.from_address.clone(),
+            from_email: stored.from_address,
+            from_domain: stored.from_domain,
+            subject: stored.subject,
+            received_at: stored.received_at,
+            has_list_unsubscribe: false,
+            body_text: stored.body_text,
+            attachments: Vec::new(),
+        };
+
+        self.process_parsed_email(&parsed, Some(event_id)).await
+    }
+
+    async fn process_parsed_email(
+        &self,
+        email: &ParsedEmail,
+        existing_event_id: Option<i64>,
+    ) -> Result<EventWithActions, Error> {
+        let dedup_key = format!("gmail:msg:{}", email.message_id);
+        let event_id = match existing_event_id {
+            Some(id) => id,
+            None => self.store().create_event(
+                "gmail_message",
+                "gmail",
+                Some(&dedup_key),
+                &format!("Gmail 受信: {}", email.subject),
+                &json!({
+                    "message_id": email.message_id,
+                    "from": email.from_email,
+                    "from_domain": email.from_domain,
+                    "subject": email.subject,
+                    "received_at": email.received_at,
+                    "uid": email.uid,
+                    "attachment_count": email.attachments.len(),
+                }),
+                "pending",
+            )?,
+        };
+
+        let (evidence_url, attachment_meta, mut any_failed) =
+            self.process_email_attachments(event_id, email).await?;
+
+        let (raw_classification, cls_source, llm_failed) =
+            self.classify_email_body(event_id, email).await?;
+        if llm_failed {
+            any_failed = true;
+        }
+
+        let classification = validate_classification(raw_classification, email);
+        let cls_json = serde_json::to_value(&classification).unwrap_or(Value::Null);
+        let att_json = Value::Array(attachment_meta);
+
+        self.store().save_gmail_message(&NewGmailMessageRecord {
+            message_id: &email.message_id,
+            mailbox: &email.mailbox,
+            uidvalidity: email.uidvalidity,
+            uid: email.uid,
+            from_address: &email.from_email,
+            from_domain: &email.from_domain,
+            subject: &email.subject,
+            received_at: &email.received_at,
+            body_text: &email.body_text,
+            attachments_json: &att_json,
+            classification_kind: classification.kind_str(),
+            classification_source: cls_source.as_str(),
+            classification_json: &cls_json,
+            event_id: Some(event_id),
+        })?;
+
+        self.store().update_event_payload(
+            event_id,
+            &json!({
+                "message_id": email.message_id,
+                "from": email.from_email,
+                "from_domain": email.from_domain,
+                "subject": email.subject,
+                "received_at": email.received_at,
+                "uid": email.uid,
+                "classification_kind": classification.kind_str(),
+                "classification_source": cls_source.as_str(),
+                "classification": cls_json,
+                "evidence_url": evidence_url,
+            }),
+        )?;
+
+        let (route_summary, route_failed) = self
+            .route_email_classification(event_id, email, &classification, evidence_url.as_deref())
+            .await?;
+        if route_failed {
+            any_failed = true;
+        }
+
+        let status = if any_failed {
+            let refreshed = self.store().get_event(event_id)?;
+            if refreshed.actions.iter().any(|a| a.status == "succeeded") {
+                "partial_failure"
+            } else {
+                "failed"
+            }
+        } else {
+            "succeeded"
+        };
+
+        self.store()
+            .update_event_status(event_id, status, Some(&route_summary))?;
+        self.store().get_event(event_id)
+    }
+
+    async fn classify_email_body(
+        &self,
+        event_id: i64,
+        email: &ParsedEmail,
+    ) -> Result<(EmailClassification, ClassificationSource, bool), Error> {
+        if let Some(cls) = classify_deterministic(email) {
+            return Ok((cls, ClassificationSource::Deterministic, false));
+        }
+        let Some(llm) = self.llm_classifier() else {
+            return Ok((
+                EmailClassification::Ignore {
+                    reason: "unclassified_no_llm".to_owned(),
+                },
+                ClassificationSource::Fallback,
+                false,
+            ));
+        };
+        match llm.classify(email).await {
+            Ok(cls) => Ok((cls, ClassificationSource::Llm, false)),
+            Err(err) => {
+                let aid = self.store().upsert_action(
+                    event_id,
+                    &format!("llm:classify:{}", email.message_id),
+                    "llm",
+                    "llm_classify",
+                    &json!({"subject": email.subject}),
+                )?;
+                self.store().mark_action_failed(aid, &err)?;
+                Ok((
+                    EmailClassification::Ignore {
+                        reason: format!("llm_error: {err}"),
+                    },
+                    ClassificationSource::Fallback,
+                    true,
+                ))
+            }
+        }
+    }
+
+    async fn process_email_attachments(
+        &self,
+        event_id: i64,
+        email: &ParsedEmail,
+    ) -> Result<(Option<String>, Vec<Value>, bool), Error> {
+        let mut any_failed = false;
+        let mut evidence_url: Option<String> = None;
+        let mut attachment_meta = Vec::new();
+
+        for (idx, att) in email.attachments.iter().enumerate() {
+            attachment_meta.push(json!({
+                "index": idx,
+                "filename": att.filename,
+                "content_type": att.content_type,
+                "size": att.bytes.len(),
+            }));
+            let Ok(kind) = detect_file_kind(&att.bytes, Some(&att.filename)) else {
+                continue;
+            };
+            let (doc_url, failed) = self
+                .process_single_attachment(event_id, &email.message_id, idx, att, kind)
+                .await?;
+            if evidence_url.is_none() {
+                evidence_url = doc_url;
+            }
+            if failed {
+                any_failed = true;
+            }
+        }
+
+        Ok((evidence_url, attachment_meta, any_failed))
+    }
+
+    async fn process_single_attachment(
+        &self,
+        event_id: i64,
+        message_id: &str,
+        idx: usize,
+        att: &EmailAttachment,
+        kind: DetectedFileKind,
+    ) -> Result<(Option<String>, bool), Error> {
+        match kind {
+            DetectedFileKind::PdfDocument => {
+                let att_key = format!("gmail:att:{message_id}:{idx}");
+                let upload_aid = self.store().upsert_action(
+                    event_id,
+                    &format!("shoebox:upload:{att_key}"),
+                    TargetService::Shoebox.as_str(),
+                    "shoebox_upload",
+                    &json!({"filename": att.filename, "external_key": att_key}),
+                )?;
+                match self
+                    .clients()
+                    .shoebox_upload_pdf(att.bytes.clone(), &att.filename, "gmail", &att_key)
+                    .await
+                {
+                    Ok(doc) => {
+                        let doc_val = serde_json::to_value(&doc).unwrap_or(Value::Null);
+                        self.store().mark_action_succeeded(
+                            upload_aid,
+                            Some(&doc.id.to_string()),
+                            Some(&doc_val),
+                        )?;
+                        let shoebox_base = self
+                            .config()
+                            .shoebox_url
+                            .as_deref()
+                            .unwrap_or("http://localhost:5001");
+                        let doc_url =
+                            format!("{}/?doc={}", shoebox_base.trim_end_matches('/'), doc.id);
+                        let planned = plan_shoebox_document_actions(&doc, shoebox_base);
+                        let (_, fail_cnt) =
+                            self.execute_planned_actions_pub(event_id, &planned).await?;
+                        Ok((Some(doc_url), fail_cnt > 0))
+                    }
+                    Err(err) => {
+                        self.store().mark_action_failed(upload_aid, &err)?;
+                        Ok((None, true))
+                    }
+                }
+            }
+            DetectedFileKind::MoneytreeCsv | DetectedFileKind::MoneytreeXlsx => {
+                let digest = sha256_hex(&att.bytes);
+                let import_aid = self.store().upsert_action(
+                    event_id,
+                    &format!("import:moneytree:{digest}"),
+                    TargetService::MoneyLedger.as_str(),
+                    "import_moneytree",
+                    &json!({"filename": att.filename}),
+                )?;
+                match self
+                    .clients()
+                    .money_ledger_import_moneytree(att.bytes.clone(), &att.filename)
+                    .await
+                {
+                    Ok(rep) => {
+                        let rep_val = serde_json::to_value(&rep).unwrap_or(Value::Null);
+                        self.store()
+                            .mark_action_succeeded(import_aid, None, Some(&rep_val))?;
+                        let _ = self.store().clear_all_stale_accounts();
+                        let (_, _, post_failed) =
+                            self.finish_moneytree_post_import_pub(event_id).await?;
+                        Ok((None, post_failed))
+                    }
+                    Err(err) => {
+                        self.store().mark_action_failed(import_aid, &err)?;
+                        Ok((None, true))
+                    }
+                }
+            }
+            DetectedFileKind::MoneyforwardCsv => {
+                let digest = sha256_hex(&att.bytes);
+                let import_aid = self.store().upsert_action(
+                    event_id,
+                    &format!("import:moneyforward:{digest}"),
+                    TargetService::MoneyLedger.as_str(),
+                    "import_moneyforward",
+                    &json!({"filename": att.filename}),
+                )?;
+                match self
+                    .clients()
+                    .money_ledger_import_moneyforward(att.bytes.clone(), &att.filename)
+                    .await
+                {
+                    Ok(rep) => {
+                        let rep_val = serde_json::to_value(&rep).unwrap_or(Value::Null);
+                        self.store()
+                            .mark_action_succeeded(import_aid, None, Some(&rep_val))?;
+                        Ok((None, false))
+                    }
+                    Err(err) => {
+                        self.store().mark_action_failed(import_aid, &err)?;
+                        Ok((None, true))
+                    }
+                }
+            }
+        }
+    }
+
+    async fn route_email_classification(
+        &self,
+        event_id: i64,
+        email: &ParsedEmail,
+        cls: &EmailClassification,
+        evidence_url: Option<&str>,
+    ) -> Result<(String, bool), Error> {
+        let ext_key = format!("gmail:msg:{}", email.message_id);
+        match cls {
+            EmailClassification::CardSpendAlert { .. } => {
+                self.route_card_spend_alert(event_id, &ext_key, cls, evidence_url)
+                    .await
+            }
+            EmailClassification::EcOrderReceipt { .. } => {
+                self.route_ec_receipt(event_id, email, &ext_key, cls, evidence_url)
+                    .await
+            }
+            EmailClassification::BillConfirmed { .. } => {
+                self.route_bill_confirmed(event_id, email, &ext_key, cls, evidence_url)
+                    .await
+            }
+            EmailClassification::BankMovement { .. } => {
+                self.route_bank_movement(event_id, &ext_key, cls, evidence_url)
+                    .await
+            }
+            EmailClassification::SecuritiesTrade { .. } => {
+                self.route_securities_trade(event_id, &ext_key, cls).await
+            }
+            EmailClassification::ImportantNotice { .. } => {
+                self.route_important_notice(event_id, &ext_key, cls, evidence_url)
+                    .await
+            }
+            EmailClassification::Ignore { reason } => {
+                Ok((format!("メール無視（{reason}）: {}", email.subject), false))
+            }
+        }
+    }
+
+    async fn route_card_spend_alert(
+        &self,
+        event_id: i64,
+        ext_key: &str,
+        cls: &EmailClassification,
+        evidence_url: Option<&str>,
+    ) -> Result<(String, bool), Error> {
+        let EmailClassification::CardSpendAlert {
+            card_hint,
+            amount_yen,
+            occurred_on,
+            merchant,
+            memo,
+        } = cls
+        else {
+            return Ok((String::new(), false));
+        };
+        let accounts = self
+            .clients()
+            .money_ledger_list_accounts()
+            .await
+            .unwrap_or_default();
+        let account_id =
+            resolve_account_id(&accounts, "credit_card", card_hint.as_deref()).unwrap_or(1);
+        let mut payload = json!({
+            "account_id": account_id,
+            "occurred_on": occurred_on,
+            "kind": "expense",
+            "amount_yen": amount_yen,
+            "status": "tentative",
+            "merchant": merchant,
+            "source": "gmail",
+            "external_key": ext_key,
+        });
+        if let Some(m) = memo {
+            payload["memo"] = json!(m);
+        }
+        if let Some(url) = evidence_url {
+            payload["evidence_url"] = json!(url);
+        }
+        let aid = self.store().upsert_action(
+            event_id,
+            &format!("tx:upsert:{ext_key}"),
+            TargetService::MoneyLedger.as_str(),
+            "tx_upsert",
+            &payload,
+        )?;
+        match self
+            .clients()
+            .money_ledger_upsert_transaction(&payload)
+            .await
+        {
+            Ok(resp) => {
+                let remote = resp
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .map(|n| n.to_string());
+                self.store()
+                    .mark_action_succeeded(aid, remote.as_deref(), Some(&resp))?;
+                let label = if merchant.is_empty() {
+                    "店名不明"
+                } else {
+                    merchant
+                };
+                Ok((
+                    format!("クレカ速報登録: {label}（¥{}）", format_yen(*amount_yen)),
+                    false,
+                ))
+            }
+            Err(err) => {
+                self.store().mark_action_failed(aid, &err)?;
+                Ok((
+                    format!("クレカ速報登録失敗（¥{}）", format_yen(*amount_yen)),
+                    true,
+                ))
+            }
+        }
+    }
+
+    async fn route_ec_receipt(
+        &self,
+        event_id: i64,
+        email: &ParsedEmail,
+        ext_key: &str,
+        cls: &EmailClassification,
+        evidence_url: Option<&str>,
+    ) -> Result<(String, bool), Error> {
+        let EmailClassification::EcOrderReceipt {
+            store_name,
+            item_summary,
+            amount_yen,
+            ordered_on,
+            order_url,
+        } = cls
+        else {
+            return Ok((String::new(), false));
+        };
+        let txs = match self
+            .clients()
+            .money_ledger_list_tentative_transactions()
+            .await
+        {
+            Ok(list) => list,
+            Err(err) => {
+                let aid = self.store().upsert_action(
+                    event_id,
+                    &format!("tx:enrich_lookup:{ext_key}"),
+                    TargetService::MoneyLedger.as_str(),
+                    "tx_enrich",
+                    &json!({"amount_yen": amount_yen, "ordered_on": ordered_on}),
+                )?;
+                self.store().mark_action_failed(aid, &err)?;
+                return Ok((format!("EC領収書照合失敗: {store_name}"), true));
+            }
+        };
+        let Some(matched) = find_matching_tentative_card_tx(&txs, *amount_yen, ordered_on) else {
+            return Ok((
+                format!(
+                    "EC領収書記録（一致する仮明細なし）: {store_name} / {item_summary}（¥{}）",
+                    format_yen(*amount_yen)
+                ),
+                false,
+            ));
+        };
+
+        let mut patch = json!({
+            "merchant": store_name,
+            "memo": item_summary,
+        });
+        if let Some(url) = evidence_url.or(order_url.as_deref()) {
+            patch["evidence_url"] = json!(url);
+        }
+        let aid = self.store().upsert_action(
+            event_id,
+            &format!("tx:enrich:{}:{}", matched.id, email.message_id),
+            TargetService::MoneyLedger.as_str(),
+            "tx_enrich",
+            &json!({"transaction_id": matched.id, "patch": patch}),
+        )?;
+        match self
+            .clients()
+            .money_ledger_patch_transaction(matched.id, &patch)
+            .await
+        {
+            Ok(resp) => {
+                self.store().mark_action_succeeded(
+                    aid,
+                    Some(&matched.id.to_string()),
+                    Some(&resp),
+                )?;
+                Ok((
+                    format!(
+                        "EC領収書で明細補完: {store_name} / {item_summary}（¥{}）",
+                        format_yen(*amount_yen)
+                    ),
+                    false,
+                ))
+            }
+            Err(err) => {
+                self.store().mark_action_failed(aid, &err)?;
+                Ok((format!("EC領収書補完失敗: {store_name}"), true))
+            }
+        }
+    }
+
+    async fn route_bill_confirmed(
+        &self,
+        event_id: i64,
+        email: &ParsedEmail,
+        ext_key: &str,
+        cls: &EmailClassification,
+        evidence_url: Option<&str>,
+    ) -> Result<(String, bool), Error> {
+        let EmailClassification::BillConfirmed {
+            issuer,
+            title,
+            amount_yen,
+            due_date,
+            account_hint,
+            payment_method,
+            amount_masked,
+        } = cls
+        else {
+            return Ok((String::new(), false));
+        };
+        if *amount_masked || amount_yen.is_none() {
+            let key = account_hint
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(issuer);
+            self.store()
+                .flag_stale_account_with_kind(key, "unconfirmed_bill", title)?;
+            let (_, _, rem_failed) = self.maybe_issue_sync_reminder_for_event(event_id).await?;
+            return Ok((
+                format!("未確定請求到着（金額伏せ字・要突合）: {issuer}"),
+                rem_failed,
+            ));
+        }
+
+        let amt = amount_yen.unwrap_or(0);
+        let due = due_date
+            .clone()
+            .or_else(|| parse_date_prefix(&email.received_at).map(|d| d.to_string()))
+            .unwrap_or_else(|| "1970-01-01".to_owned());
+        let accounts = self
+            .clients()
+            .money_ledger_list_accounts()
+            .await
+            .unwrap_or_default();
+        let withdrawal_id = resolve_account_id(&accounts, "bank", account_hint.as_deref());
+        let mut payload = json!({
+            "title": title,
+            "issuer": issuer,
+            "payment_method": payment_method.as_deref().unwrap_or("auto_debit"),
+            "due_date": due,
+            "amount_yen": amt,
+            "source": "gmail",
+            "external_key": ext_key,
+        });
+        if let Some(wid) = withdrawal_id {
+            payload["withdrawal_account_id"] = json!(wid);
+        }
+        if let Some(url) = evidence_url {
+            payload["evidence_url"] = json!(url);
+        }
+        let aid = self.store().upsert_action(
+            event_id,
+            &format!("bill:upsert:{ext_key}"),
+            TargetService::MoneyLedger.as_str(),
+            "bill_upsert",
+            &payload,
+        )?;
+        match self.clients().money_ledger_upsert_bill(&payload).await {
+            Ok(resp) => {
+                let remote = resp
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .map(|n| n.to_string());
+                self.store()
+                    .mark_action_succeeded(aid, remote.as_deref(), Some(&resp))?;
+                let runway_failed = match self.sync_runway_into_event_pub(event_id).await {
+                    Ok(sum) => sum.failed_actions > 0,
+                    Err(_) => true,
+                };
+                Ok((
+                    format!("請求確定登録: {issuer}（¥{}）", format_yen(amt)),
+                    runway_failed,
+                ))
+            }
+            Err(err) => {
+                self.store().mark_action_failed(aid, &err)?;
+                Ok((format!("請求確定登録失敗: {issuer}"), true))
+            }
+        }
+    }
+
+    async fn route_bank_movement(
+        &self,
+        event_id: i64,
+        ext_key: &str,
+        cls: &EmailClassification,
+        evidence_url: Option<&str>,
+    ) -> Result<(String, bool), Error> {
+        let EmailClassification::BankMovement {
+            bank_name,
+            account_hint,
+            direction,
+            amount_yen,
+            occurred_on,
+            summary,
+            amount_masked,
+        } = cls
+        else {
+            return Ok((String::new(), false));
+        };
+        if *amount_masked || amount_yen.is_none() {
+            let key = account_hint
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(bank_name);
+            self.store()
+                .flag_stale_account_with_kind(key, "stale_balance", summary)?;
+            let (_, _, rem_failed) = self.maybe_issue_sync_reminder_for_event(event_id).await?;
+            return Ok((
+                format!("銀行変動検知（金額伏せ字・stale_balance 記録）: {key}"),
+                rem_failed,
+            ));
+        }
+
+        let amt = amount_yen.unwrap_or(0);
+        let accounts = self
+            .clients()
+            .money_ledger_list_accounts()
+            .await
+            .unwrap_or_default();
+        let account_id = resolve_account_id(
+            &accounts,
+            "bank",
+            account_hint.as_deref().or(Some(bank_name.as_str())),
+        )
+        .unwrap_or(1);
+        let tx_kind = if direction == "income" {
+            "income"
+        } else {
+            "expense"
+        };
+        let mut payload = json!({
+            "account_id": account_id,
+            "occurred_on": occurred_on,
+            "kind": tx_kind,
+            "amount_yen": amt,
+            "status": "confirmed",
+            "merchant": bank_name,
+            "memo": summary,
+            "source": "gmail",
+            "external_key": ext_key,
+        });
+        if let Some(url) = evidence_url {
+            payload["evidence_url"] = json!(url);
+        }
+        let aid = self.store().upsert_action(
+            event_id,
+            &format!("tx:upsert:{ext_key}"),
+            TargetService::MoneyLedger.as_str(),
+            "tx_upsert",
+            &payload,
+        )?;
+        match self
+            .clients()
+            .money_ledger_upsert_transaction(&payload)
+            .await
+        {
+            Ok(resp) => {
+                let remote = resp
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .map(|n| n.to_string());
+                self.store()
+                    .mark_action_succeeded(aid, remote.as_deref(), Some(&resp))?;
+                Ok((
+                    format!("銀行取引登録: {bank_name}（¥{}）", format_yen(amt)),
+                    false,
+                ))
+            }
+            Err(err) => {
+                self.store().mark_action_failed(aid, &err)?;
+                Ok((format!("銀行取引登録失敗: {bank_name}"), true))
+            }
+        }
+    }
+
+    async fn route_securities_trade(
+        &self,
+        event_id: i64,
+        ext_key: &str,
+        cls: &EmailClassification,
+    ) -> Result<(String, bool), Error> {
+        let EmailClassification::SecuritiesTrade {
+            broker_hint,
+            asset_kind,
+            symbol,
+            name,
+            currency,
+            side,
+            quantity,
+            traded_on,
+        } = cls
+        else {
+            return Ok((String::new(), false));
+        };
+        let accounts = self
+            .clients()
+            .money_ledger_list_accounts()
+            .await
+            .unwrap_or_default();
+        let account_id =
+            resolve_account_id(&accounts, "securities", broker_hint.as_deref()).unwrap_or(1);
+        let mut payload = json!({
+            "account_id": account_id,
+            "asset_kind": asset_kind,
+            "symbol": symbol,
+            "currency": currency,
+            "side": side,
+            "quantity": quantity,
+            "traded_on": traded_on,
+            "external_key": ext_key,
+        });
+        if let Some(n) = name {
+            payload["name"] = json!(n);
+        }
+        let aid = self.store().upsert_action(
+            event_id,
+            &format!("holding:trade:{ext_key}"),
+            TargetService::MoneyLedger.as_str(),
+            "holding_trade",
+            &payload,
+        )?;
+        match self
+            .clients()
+            .money_ledger_apply_holding_trade(&payload)
+            .await
+        {
+            Ok(resp) => {
+                self.store()
+                    .mark_action_succeeded(aid, Some(symbol), Some(&resp))?;
+                Ok((
+                    format!("証券約定反映: {symbol}（{side} {quantity}）"),
+                    false,
+                ))
+            }
+            Err(err) => {
+                self.store().mark_action_failed(aid, &err)?;
+                Ok((format!("証券約定反映失敗: {symbol}"), true))
+            }
+        }
+    }
+
+    async fn route_important_notice(
+        &self,
+        event_id: i64,
+        ext_key: &str,
+        cls: &EmailClassification,
+        evidence_url: Option<&str>,
+    ) -> Result<(String, bool), Error> {
+        let EmailClassification::ImportantNotice {
+            title,
+            due_date,
+            url,
+            summary,
+        } = cls
+        else {
+            return Ok((String::new(), false));
+        };
+        let mut payload = json!({
+            "title": title,
+            "external_key": ext_key,
+            "source": "gmail",
+            "body": summary,
+        });
+        if let Some(due) = due_date {
+            payload["due"] = json!(due);
+        }
+        if let Some(link) = evidence_url.or(url.as_deref()) {
+            payload["url"] = json!(link);
+        }
+        let aid = self.store().upsert_action(
+            event_id,
+            &format!("todo:upsert:{ext_key}"),
+            TargetService::TodoList.as_str(),
+            "todo_upsert",
+            &payload,
+        )?;
+        match self.clients().todo_list_upsert(&payload).await {
+            Ok(todo) => {
+                let val = serde_json::to_value(&todo).unwrap_or(Value::Null);
+                self.store()
+                    .mark_action_succeeded(aid, Some(&todo.id), Some(&val))?;
+                Ok((format!("重要連絡 ToDo 登録: {title}"), false))
+            }
+            Err(err) => {
+                self.store().mark_action_failed(aid, &err)?;
+                Ok((format!("重要連絡 ToDo 登録失敗: {title}"), true))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_tentative_card_tx_within_24h_same_amount_and_generic_merchant() {
+        let txs = vec![
+            MoneyLedgerTransaction {
+                id: 1,
+                account_id: 2,
+                occurred_on: "2026-05-10".to_owned(),
+                kind: "expense".to_owned(),
+                amount_yen: 4980,
+                status: "tentative".to_owned(),
+                merchant: "Visa加盟店".to_owned(),
+                memo: None,
+                source: "gmail".to_owned(),
+                external_key: Some("gmail:msg:1".to_owned()),
+                evidence_url: None,
+            },
+            MoneyLedgerTransaction {
+                id: 2,
+                account_id: 2,
+                occurred_on: "2026-05-10".to_owned(),
+                kind: "expense".to_owned(),
+                amount_yen: 4980,
+                status: "tentative".to_owned(),
+                merchant: "スターバックス".to_owned(),
+                memo: None,
+                source: "gmail".to_owned(),
+                external_key: Some("gmail:msg:2".to_owned()),
+                evidence_url: None,
+            },
+        ];
+
+        let matched = find_matching_tentative_card_tx(&txs, 4980, "2026-05-11");
+        assert_eq!(
+            matched.map(|t| t.id),
+            Some(1),
+            "should match tentative Visa加盟店 tx within 1 day"
+        );
+        assert!(
+            find_matching_tentative_card_tx(&txs, 4980, "2026-05-13").is_none(),
+            "tx older than ±24h must not match"
+        );
+    }
+}

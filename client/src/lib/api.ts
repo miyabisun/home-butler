@@ -74,6 +74,7 @@ export interface EventWithActions {
   source: string;
   dedup_key: string | null;
   summary: string;
+  payload_json?: Record<string, unknown>;
   status: string;
   created_at: string;
   updated_at: string;
@@ -82,12 +83,14 @@ export interface EventWithActions {
 
 export interface StaleAccount {
   account_key: string;
+  flag_kind?: string;
   reason: string;
   flagged_at: string;
 }
 
 export interface DashboardResponse {
   service_health: ServiceHealth;
+  gmail_enabled?: boolean;
   runway: DashboardRunway | null;
   review_count: number | null;
   open_todos: TodoItem[];
@@ -165,8 +168,18 @@ export async function triggerShoeboxSync(): Promise<unknown> {
   return parseJson<unknown>(resp);
 }
 
+export async function triggerGmailSync(): Promise<unknown> {
+  const resp = await fetch("/api/sync/gmail", { method: "POST" });
+  return parseJson<unknown>(resp);
+}
+
 export async function retryEvent(eventId: number): Promise<EventWithActions> {
   const resp = await fetch(`/api/events/${eventId}/retry`, { method: "POST" });
+  return parseJson<EventWithActions>(resp);
+}
+
+export async function rerunEvent(eventId: number): Promise<EventWithActions> {
+  const resp = await fetch(`/api/events/${eventId}/rerun`, { method: "POST" });
   return parseJson<EventWithActions>(resp);
 }
 
@@ -207,5 +220,49 @@ export function docNatureLabel(nature: string): string {
       return "領収書";
     default:
       return nature || "書類";
+  }
+}
+
+export function eventTypeLabel(eventType: string): string {
+  switch (eventType) {
+    case "gmail_message":
+      return "Gmail振り分け";
+    case "file_moneytree":
+      return "Moneytree取込";
+    case "file_moneyforward":
+      return "MoneyForward取込";
+    case "file_pdf":
+      return "PDF取込";
+    case "reconcile_check":
+      return "突合チェック";
+    case "shoebox_poll":
+      return "書面同期";
+    case "market_prices":
+      return "時価更新";
+    case "notification":
+      return "通知受信";
+    default:
+      return eventType;
+  }
+}
+
+export function classificationLabel(kind: string): string {
+  switch (kind) {
+    case "card_spend_alert":
+      return "クレカ速報";
+    case "ec_order_receipt":
+      return "EC領収書";
+    case "bill_confirmed":
+      return "請求確定";
+    case "bank_movement":
+      return "銀行通知";
+    case "securities_trade":
+      return "証券約定";
+    case "important_notice":
+      return "重要連絡";
+    case "ignore":
+      return "対象外";
+    default:
+      return kind;
   }
 }

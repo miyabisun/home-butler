@@ -15,6 +15,7 @@ const sampleDashboard: DashboardResponse = {
     todo_list: "ok",
     shoebox: "ok",
   },
+  gmail_enabled: true,
   runway: {
     total_bank_cash_yen: 250_000,
     scheduled_bills_yen: 95_000,
@@ -107,8 +108,45 @@ const sampleDashboard: DashboardResponse = {
         },
       ],
     },
+    {
+      id: 2,
+      event_type: "gmail_message",
+      source: "gmail",
+      dedup_key: "gmail:msg:card-1@vpass.ne.jp",
+      summary: "クレカ速報登録: Visa加盟店（¥4,980）",
+      payload_json: {
+        from: "info@vpass.ne.jp",
+        subject: "【三井住友カード】ご利用のお知らせ",
+        classification_kind: "card_spend_alert",
+      },
+      status: "succeeded",
+      created_at: "2026-05-10T01:00:00Z",
+      updated_at: "2026-05-10T01:00:00Z",
+      actions: [
+        {
+          id: 20,
+          event_id: 2,
+          action_key: "tx:upsert:gmail:msg:card-1@vpass.ne.jp",
+          target_service: "money_ledger",
+          action_type: "tx_upsert",
+          status: "succeeded",
+          remote_id: "100",
+          error_message: null,
+          attempts: 1,
+          created_at: "2026-05-10T01:00:00Z",
+          updated_at: "2026-05-10T01:00:00Z",
+        },
+      ],
+    },
   ],
-  stale_accounts: [],
+  stale_accounts: [
+    {
+      account_key: "auじぶん銀行",
+      flag_kind: "stale_balance",
+      reason: "【auじぶん銀行】入金のお知らせ",
+      flagged_at: "2026-05-10T01:00:00Z",
+    },
+  ],
 };
 
 describe("App dashboard and history flows", () => {
@@ -140,6 +178,18 @@ describe("App dashboard and history flows", () => {
             { status: 200, headers: { "content-type": "application/json" } },
           );
         }
+        if (url === "/api/events/2/rerun" && init?.method === "POST") {
+          return new Response(
+            JSON.stringify(sampleDashboard.recent_events[1]),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url === "/api/sync/gmail" && init?.method === "POST") {
+          return new Response(JSON.stringify({ enabled: true, processed: 0 }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
         return new Response("not found", { status: 404 });
       },
     );
@@ -154,16 +204,44 @@ describe("App dashboard and history flows", () => {
     expect(screen.getByText("生活費口座")).toBeTruthy();
     expect(screen.getByText("水道局")).toBeTruthy();
     expect(screen.getByText(/要確認 2 件/)).toBeTruthy();
+    expect(screen.getByText("auじぶん銀行")).toBeTruthy();
 
-    // Switch to History tab and click retry
+    // Switch to History tab and click retry + rerun + Gmail sync
     const historyTab = screen.getByRole("tab", { name: /履歴/ });
     await fireEvent.click(historyTab);
+
+    expect(await screen.findByText("クレカ速報")).toBeTruthy();
 
     const retryBtn = await screen.findByRole("button", { name: "再試行" });
     await fireEvent.click(retryBtn);
 
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith("/api/events/1/retry", {
+        method: "POST",
+      });
+    });
+
+    const rerunBtn = (await screen.findByRole("button", {
+      name: "再実行",
+    })) as HTMLButtonElement;
+    await waitFor(() => {
+      expect(rerunBtn.disabled).toBe(false);
+    });
+    await fireEvent.click(rerunBtn);
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith("/api/events/2/rerun", {
+        method: "POST",
+      });
+    });
+
+    const gmailSyncBtn = await screen.findByRole("button", {
+      name: "Gmail 同期",
+    });
+    await fireEvent.click(gmailSyncBtn);
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith("/api/sync/gmail", {
         method: "POST",
       });
     });

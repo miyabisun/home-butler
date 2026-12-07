@@ -2,7 +2,9 @@
   import { onMount } from "svelte";
   import {
     fetchDashboard,
+    rerunEvent,
     retryEvent,
+    triggerGmailSync,
     triggerReconcileCheck,
     triggerShoeboxSync,
     uploadFile,
@@ -95,6 +97,32 @@
       loadError = err instanceof Error ? err.message : "再試行に失敗しました";
     } finally {
       retryingId = null;
+    }
+  }
+
+  async function handleRerun(eventId: number) {
+    retryingId = eventId;
+    try {
+      await rerunEvent(eventId);
+      await loadDashboard();
+    } catch (err) {
+      loadError = err instanceof Error ? err.message : "再実行に失敗しました";
+    } finally {
+      retryingId = null;
+    }
+  }
+
+  async function handleGmailSync() {
+    busyAction = "gmail";
+    loadError = null;
+    try {
+      await triggerGmailSync();
+      await loadDashboard();
+    } catch (err) {
+      loadError =
+        err instanceof Error ? err.message : "Gmail 同期に失敗しました";
+    } finally {
+      busyAction = null;
     }
   }
 
@@ -291,9 +319,13 @@
       <div id="panel-history" role="tabpanel" aria-labelledby="tab-history">
         <HistoryTab
           events={dashboard.recent_events}
+          gmailEnabled={Boolean(dashboard.gmail_enabled)}
+          syncingGmail={busyAction === "gmail"}
           {retryingId}
           {focusedEventId}
           onRetry={(id) => void handleRetry(id)}
+          onRerun={(id) => void handleRerun(id)}
+          onGmailSync={() => void handleGmailSync()}
           onRefresh={() => void loadDashboard()}
         />
       </div>

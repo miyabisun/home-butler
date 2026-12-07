@@ -2,7 +2,10 @@
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Query, Request, State},
+    extract::{
+        DefaultBodyLimit, FromRequest, Multipart, Path, Query, Request, State,
+        multipart::MultipartRejection,
+    },
     http::StatusCode,
     response::IntoResponse,
     routing::{get, post},
@@ -10,9 +13,15 @@ use axum::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use crate::{domain::NotificationInput, error::Error, orchestrator::Orchestrator};
+use crate::{
+    domain::{MAX_UPLOAD_BYTES, MAX_UPLOAD_PHOTO_PAGES, NotificationInput, UploadedFilePart},
+    error::Error,
+    orchestrator::Orchestrator,
+};
 
-const MAX_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
+/// Allow small multipart framing overhead above [`MAX_UPLOAD_BYTES`] so the handler can return
+/// an explicit HTTP 400 error when uploaded payload bytes exceed 50 MiB.
+const MULTIPART_BODY_LIMIT_BYTES: usize = MAX_UPLOAD_BYTES + 2 * 1024 * 1024;
 
 pub type AppState = Orchestrator;
 
@@ -51,7 +60,7 @@ pub fn api_router(state: AppState) -> Router {
         .route("/dashboard", get(get_dashboard))
         .route(
             "/ingest/file",
-            post(ingest_file).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
+            post(ingest_file).layer(DefaultBodyLimit::max(MULTIPART_BODY_LIMIT_BYTES)),
         )
         .route("/ingest/notification", post(ingest_notification))
         .route("/reconcile/check", post(reconcile_check))
@@ -84,10 +93,12 @@ async fn get_dashboard(State(orch): State<AppState>) -> Result<Json<Value>, Erro
 
 async fn ingest_file(
     State(orch): State<AppState>,
-    mut multipart: Multipart,
+    multipart: Result<Multipart, MultipartRejection>,
 ) -> Result<Json<Value>, Error> {
-    let mut file_bytes: Option<Vec<u8>> = None;
-    let mut part_filename: Option<String> = None;
+    let mut multipart = multipart
+        .map_err(|e| Error::Invalid(format!("invalid multipart upload: {}", e.body_text())))?;
+    let mut files: Vec<UploadedFilePart> = Vec::new();
+    let mut total_bytes = 0usize;
     let mut explicit_filename: Option<String> = None;
     let mut source: Option<String> = None;
 
@@ -98,19 +109,29 @@ async fn ingest_file(
     {
         match field.name() {
             Some("file") => {
-                if part_filename.is_none() {
-                    part_filename = field.file_name().map(str::to_owned);
+                if files.len() >= MAX_UPLOAD_PHOTO_PAGES {
+                    return Err(Error::Invalid(format!(
+                        "too many files in one upload (max {MAX_UPLOAD_PHOTO_PAGES})"
+                    )));
                 }
+                let part_filename = field.file_name().map(str::to_owned);
                 let data = field
                     .bytes()
                     .await
                     .map_err(|e| Error::Invalid(format!("failed reading file bytes: {e}")))?;
-                if data.len() > MAX_UPLOAD_BYTES {
+                if data.is_empty() {
+                    return Err(Error::Invalid("uploaded file is empty".to_owned()));
+                }
+                total_bytes = total_bytes.saturating_add(data.len());
+                if total_bytes > MAX_UPLOAD_BYTES {
                     return Err(Error::Invalid(
-                        "uploaded file exceeds 50 MiB limit".to_owned(),
+                        "uploaded files exceed 50 MiB limit".to_owned(),
                     ));
                 }
-                file_bytes = Some(data.to_vec());
+                files.push(UploadedFilePart {
+                    bytes: data.to_vec(),
+                    filename: part_filename,
+                });
             }
             Some("filename") => {
                 explicit_filename = Some(
@@ -132,20 +153,20 @@ async fn ingest_file(
         }
     }
 
-    let bytes = file_bytes
-        .ok_or_else(|| Error::Invalid("missing 'file' field in multipart upload".to_owned()))?;
-    let filename = explicit_filename
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or(part_filename.as_deref());
+    if files.is_empty() {
+        return Err(Error::Invalid(
+            "missing 'file' field in multipart upload".to_owned(),
+        ));
+    }
     let src = source
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("upload");
 
-    let res = orch.ingest_file(bytes, filename, src).await?;
+    let res = orch
+        .ingest_files(files, explicit_filename.as_deref(), src)
+        .await?;
     Ok(Json(json!(res)))
 }
 

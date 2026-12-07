@@ -10,6 +10,10 @@ use time::{Date, OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub const MONEYTREE_SYNC_EXTERNAL_KEY: &str = "home-butler:moneytree-sync";
 pub const HOME_BUTLER_SOURCE: &str = "home-butler";
+/// Maximum total uploaded bytes accepted by `POST /api/ingest/file` (50 MiB).
+pub const MAX_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
+/// Maximum number of image pages accepted in a single multipart document upload.
+pub const MAX_UPLOAD_PHOTO_PAGES: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -18,6 +22,7 @@ pub enum DetectedFileKind {
     MoneytreeXlsx,
     MoneyforwardCsv,
     PdfDocument,
+    ImageDocument,
 }
 
 impl DetectedFileKind {
@@ -28,8 +33,43 @@ impl DetectedFileKind {
             Self::MoneytreeXlsx => "moneytree_xlsx",
             Self::MoneyforwardCsv => "moneyforward_csv",
             Self::PdfDocument => "pdf_document",
+            Self::ImageDocument => "image_document",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageFormat {
+    Jpeg,
+    Png,
+    Webp,
+}
+
+impl ImageFormat {
+    #[must_use]
+    pub fn mime_type(self) -> &'static str {
+        match self {
+            Self::Jpeg => "image/jpeg",
+            Self::Png => "image/png",
+            Self::Webp => "image/webp",
+        }
+    }
+
+    #[must_use]
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Jpeg => "jpg",
+            Self::Png => "png",
+            Self::Webp => "webp",
+        }
+    }
+}
+
+/// One raw `file` part extracted from a multipart upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadedFilePart {
+    pub bytes: Vec<u8>,
+    pub filename: Option<String>,
 }
 
 /// Computes lowercase hex SHA-256 of raw bytes.
@@ -37,6 +77,24 @@ impl DetectedFileKind {
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
+    finalize_sha256_hex(hasher)
+}
+
+/// Computes an order-sensitive, length-delimited lowercase hex SHA-256 over uploaded file parts.
+#[must_use]
+pub fn ordered_parts_sha256_hex(parts: &[UploadedFilePart]) -> String {
+    let mut hasher = Sha256::new();
+    let count = u64::try_from(parts.len()).unwrap_or(u64::MAX);
+    hasher.update(count.to_be_bytes());
+    for part in parts {
+        let len = u64::try_from(part.bytes.len()).unwrap_or(u64::MAX);
+        hasher.update(len.to_be_bytes());
+        hasher.update(&part.bytes);
+    }
+    finalize_sha256_hex(hasher)
+}
+
+fn finalize_sha256_hex(hasher: Sha256) -> String {
     let digest = hasher.finalize();
     let mut out = String::with_capacity(digest.len() * 2);
     for b in digest {
@@ -44,6 +102,21 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         let _ = write!(out, "{b:02x}");
     }
     out
+}
+
+/// Detects JPEG, PNG, or WebP from magic bytes.
+#[must_use]
+pub fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {
+    if bytes.len() >= 3 && bytes[0..3] == [0xFF, 0xD8, 0xFF] {
+        return Some(ImageFormat::Jpeg);
+    }
+    if bytes.len() >= 8 && bytes[0..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        return Some(ImageFormat::Png);
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(ImageFormat::Webp);
+    }
+    None
 }
 
 /// Formats an integer yen amount with thousands separators (e.g. `35000` -> `"35,000"`).
@@ -76,10 +149,10 @@ pub fn decode_csv_text(bytes: &[u8]) -> String {
     decoded.into_owned()
 }
 
-/// Detects whether an uploaded file is a PDF, Moneytree CSV/XLSX, or `MoneyForward` CSV.
+/// Detects whether an uploaded file is a PDF, image (JPEG/PNG/WebP), Moneytree CSV/XLSX, or `MoneyForward` CSV.
 ///
 /// # Errors
-/// Returns an error if the file is empty, malformed PDF, or unrecognized format.
+/// Returns an error if the file is empty, malformed PDF/image, or unrecognized format.
 pub fn detect_file_kind(bytes: &[u8], filename: Option<&str>) -> Result<DetectedFileKind, String> {
     if bytes.is_empty() {
         return Err("uploaded file is empty".to_owned());
@@ -93,6 +166,13 @@ pub fn detect_file_kind(bytes: &[u8], filename: Option<&str>) -> Result<Detected
     }
     if ext.as_deref() == Some("pdf") {
         return Err("file has .pdf extension but does not start with %PDF-".to_owned());
+    }
+
+    if detect_image_format(bytes).is_some() {
+        return Ok(DetectedFileKind::ImageDocument);
+    }
+    if matches!(ext.as_deref(), Some("jpg" | "jpeg" | "png" | "webp")) {
+        return Err("file has image extension but is not a valid JPEG/PNG/WebP image".to_owned());
     }
 
     if (bytes.len() >= 4 && &bytes[0..4] == b"PK\x03\x04") || ext.as_deref() == Some("xlsx") {
@@ -126,7 +206,53 @@ pub fn detect_file_kind(bytes: &[u8], filename: Option<&str>) -> Result<Detected
         return Ok(DetectedFileKind::MoneytreeCsv);
     }
 
-    Err("unsupported file format: expected Moneytree CSV/XLSX, MoneyForward CSV, or PDF".to_owned())
+    Err(
+        "unsupported file format: expected Moneytree CSV/XLSX, MoneyForward CSV, PDF, or JPEG/PNG/WebP image"
+            .to_owned(),
+    )
+}
+
+/// Validates and classifies a single or multi-part file upload batch.
+///
+/// # Errors
+/// Returns an error if the batch is empty, exceeds [`MAX_UPLOAD_PHOTO_PAGES`], contains any empty
+/// file, exceeds [`MAX_UPLOAD_BYTES`] in total, or mixes images with non-image files.
+pub fn classify_upload_batch(parts: &[UploadedFilePart]) -> Result<DetectedFileKind, String> {
+    if parts.is_empty() {
+        return Err("missing 'file' field in multipart upload".to_owned());
+    }
+    if parts.len() > MAX_UPLOAD_PHOTO_PAGES {
+        return Err(format!(
+            "too many files in one upload (max {MAX_UPLOAD_PHOTO_PAGES})"
+        ));
+    }
+
+    let mut total_bytes = 0usize;
+    for part in parts {
+        if part.bytes.is_empty() {
+            return Err("uploaded file is empty".to_owned());
+        }
+        total_bytes = total_bytes.saturating_add(part.bytes.len());
+        if total_bytes > MAX_UPLOAD_BYTES {
+            return Err("uploaded files exceed 50 MiB limit".to_owned());
+        }
+    }
+
+    if parts.len() == 1 {
+        return detect_file_kind(&parts[0].bytes, parts[0].filename.as_deref());
+    }
+
+    if parts
+        .iter()
+        .all(|p| detect_image_format(&p.bytes).is_some())
+    {
+        Ok(DetectedFileKind::ImageDocument)
+    } else {
+        Err(
+            "multiple files are only supported for JPEG/PNG/WebP images; cannot mix with PDF/CSV/XLSX"
+                .to_owned(),
+        )
+    }
 }
 
 // ---- Downstream service DTOs ----
@@ -817,6 +943,138 @@ mod tests {
             detect_file_kind(b"col1,col2\n1,2\n", Some("unknown.csv")).is_err(),
             "Unknown CSV header must be rejected"
         );
+    }
+
+    #[test]
+    fn detect_image_format_and_ordered_hash_distinguish_formats_and_order() {
+        let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00];
+        let webp = b"RIFF\x24\x00\x00\x00WEBPextra".to_vec();
+
+        assert_eq!(detect_image_format(&jpeg), Some(ImageFormat::Jpeg));
+        assert_eq!(detect_image_format(&png), Some(ImageFormat::Png));
+        assert_eq!(detect_image_format(&webp), Some(ImageFormat::Webp));
+        assert_eq!(detect_image_format(b"%PDF-1.7"), None);
+
+        assert_eq!(
+            detect_file_kind(&jpeg, Some("page1.jpg")),
+            Ok(DetectedFileKind::ImageDocument)
+        );
+        assert_eq!(
+            detect_file_kind(&png, None),
+            Ok(DetectedFileKind::ImageDocument)
+        );
+        assert_eq!(
+            detect_file_kind(&webp, Some("scan.webp")),
+            Ok(DetectedFileKind::ImageDocument)
+        );
+        assert!(
+            detect_file_kind(b"not an image", Some("fake.jpg")).is_err(),
+            "spoofed image extension must be rejected"
+        );
+
+        let forward = vec![
+            UploadedFilePart {
+                bytes: jpeg.clone(),
+                filename: None,
+            },
+            UploadedFilePart {
+                bytes: png.clone(),
+                filename: None,
+            },
+        ];
+        let reversed = vec![
+            UploadedFilePart {
+                bytes: png,
+                filename: None,
+            },
+            UploadedFilePart {
+                bytes: jpeg,
+                filename: None,
+            },
+        ];
+        assert_eq!(
+            ordered_parts_sha256_hex(&forward),
+            ordered_parts_sha256_hex(&forward),
+            "ordered hash must be deterministic"
+        );
+        assert_ne!(
+            ordered_parts_sha256_hex(&forward),
+            ordered_parts_sha256_hex(&reversed),
+            "ordered hash must distinguish page order"
+        );
+    }
+
+    #[test]
+    fn classify_upload_batch_validates_image_batches_limits_and_mixing() {
+        let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00];
+        let webp = b"RIFF\x24\x00\x00\x00WEBPextra".to_vec();
+
+        let two_pages = vec![
+            UploadedFilePart {
+                bytes: jpeg.clone(),
+                filename: Some("p1.jpg".to_owned()),
+            },
+            UploadedFilePart {
+                bytes: png.clone(),
+                filename: Some("p2.png".to_owned()),
+            },
+        ];
+        assert_eq!(
+            classify_upload_batch(&two_pages),
+            Ok(DetectedFileKind::ImageDocument)
+        );
+
+        let twenty_pages: Vec<UploadedFilePart> = (0..MAX_UPLOAD_PHOTO_PAGES)
+            .map(|i| UploadedFilePart {
+                bytes: webp.clone(),
+                filename: Some(format!("p{i}.webp")),
+            })
+            .collect();
+        assert_eq!(
+            classify_upload_batch(&twenty_pages),
+            Ok(DetectedFileKind::ImageDocument)
+        );
+
+        let mut twenty_one_pages = twenty_pages;
+        twenty_one_pages.push(UploadedFilePart {
+            bytes: jpeg.clone(),
+            filename: Some("p21.jpg".to_owned()),
+        });
+        assert!(classify_upload_batch(&twenty_one_pages).is_err());
+        assert!(classify_upload_batch(&[]).is_err());
+        assert!(
+            classify_upload_batch(&[UploadedFilePart {
+                bytes: Vec::new(),
+                filename: Some("empty.jpg".to_owned()),
+            }])
+            .is_err()
+        );
+
+        let mixed_pdf = vec![
+            UploadedFilePart {
+                bytes: jpeg,
+                filename: Some("p1.jpg".to_owned()),
+            },
+            UploadedFilePart {
+                bytes: b"%PDF-1.7\nbody".to_vec(),
+                filename: Some("doc.pdf".to_owned()),
+            },
+        ];
+        assert!(classify_upload_batch(&mixed_pdf).is_err());
+
+        let mixed_csv = vec![
+            UploadedFilePart {
+                bytes: png,
+                filename: Some("p1.png".to_owned()),
+            },
+            UploadedFilePart {
+                bytes: "日付,金額\n2026-04-01,-100\n".as_bytes().to_vec(),
+                filename: Some("mt.csv".to_owned()),
+            },
+        ];
+        assert!(classify_upload_batch(&mixed_csv).is_err());
     }
 
     #[test]

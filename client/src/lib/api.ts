@@ -147,9 +147,11 @@ export async function fetchDashboard(): Promise<DashboardResponse> {
   return parseJson<DashboardResponse>(resp);
 }
 
-export async function uploadFile(file: File): Promise<FileIngestResponse> {
+export async function uploadFiles(files: File[]): Promise<FileIngestResponse> {
   const form = new FormData();
-  form.append("file", file, file.name);
+  for (const file of files) {
+    form.append("file", file, file.name);
+  }
   form.append("source", "web");
   const resp = await fetch("/api/ingest/file", {
     method: "POST",
@@ -233,6 +235,8 @@ export function eventTypeLabel(eventType: string): string {
       return "MoneyForward取込";
     case "file_pdf":
       return "PDF取込";
+    case "file_image":
+      return "画像取込";
     case "reconcile_check":
       return "突合チェック";
     case "shoebox_poll":

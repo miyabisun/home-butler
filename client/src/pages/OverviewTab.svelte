@@ -12,7 +12,7 @@
     busyAction: string | null;
     lastIngest: FileIngestResponse | null;
     ingestError: string | null;
-    onUpload: (file: File) => void;
+    onUpload: (files: File[]) => void;
     onReconcileCheck: () => void;
     onShoeboxSync: () => void;
     onRefresh: () => void;
@@ -29,7 +29,7 @@
     onRefresh,
   }: Props = $props();
 
-  let selectedFile = $state<File | null>(null);
+  let selectedFiles = $state<File[]>([]);
   let dragging = $state(false);
   let fileInputEl = $state<HTMLInputElement | null>(null);
 
@@ -43,7 +43,7 @@
 
   function handleFileChange(event: Event) {
     const input = event.currentTarget as HTMLInputElement;
-    selectedFile = input.files?.[0] ?? null;
+    selectedFiles = Array.from(input.files ?? []);
   }
 
   function handleDragOver(event: DragEvent) {
@@ -58,24 +58,27 @@
   function handleDrop(event: DragEvent) {
     event.preventDefault();
     dragging = false;
-    const file = event.dataTransfer?.files?.[0] ?? null;
-    if (file) {
-      selectedFile = file;
-      onUpload(file);
+    const files = Array.from(event.dataTransfer?.files ?? []);
+    if (files.length > 0) {
+      selectedFiles = [];
+      if (fileInputEl) {
+        fileInputEl.value = "";
+      }
+      onUpload(files);
     }
   }
 
   function handleSubmit(event: SubmitEvent) {
     event.preventDefault();
-    if (!selectedFile) {
+    if (selectedFiles.length === 0) {
       return;
     }
-    const file = selectedFile;
-    selectedFile = null;
+    const files = [...selectedFiles];
+    selectedFiles = [];
     if (fileInputEl) {
       fileInputEl.value = "";
     }
-    onUpload(file);
+    onUpload(files);
   }
 </script>
 
@@ -195,7 +198,8 @@
     onsubmit={handleSubmit}
   >
     <label for="intake-file" class="muted">
-      Moneytree CSV / XLSX・MoneyForward CSV・請求書 PDF をドロップまたは選択
+      Moneytree CSV / XLSX・MoneyForward CSV・請求書 PDF /
+      画像（JPEG・PNG・WebP、最大 20 枚）をドロップまたは選択
     </label>
     <div class="drop-controls">
       <input
@@ -203,17 +207,24 @@
         bind:this={fileInputEl}
         class="file-input"
         type="file"
-        accept=".csv,.xlsx,.pdf,application/pdf,text/csv"
+        multiple
+        accept=".csv,.xlsx,.pdf,.jpg,.jpeg,.png,.webp,application/pdf,text/csv,image/jpeg,image/png,image/webp"
         onchange={handleFileChange}
       />
       <button
         type="submit"
         class="btn btn-primary"
-        disabled={!selectedFile || busyAction !== null}
+        disabled={selectedFiles.length === 0 || busyAction !== null}
       >
         {busyAction === "upload" ? "取り込み中…" : "取り込む"}
       </button>
     </div>
+    {#if selectedFiles.length > 1}
+      <p class="muted tabular-nums" style="margin: 0">
+        選択中: {selectedFiles.length} 件（{selectedFiles[0].name} ほか {selectedFiles.length -
+          1} 件）
+      </p>
+    {/if}
   </form>
 
   {#if ingestError}

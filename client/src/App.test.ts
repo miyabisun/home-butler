@@ -265,4 +265,138 @@ describe("App dashboard and history flows", () => {
     });
     expect(screen.getByRole("button", { name: "再読込" })).toBeTruthy();
   });
+
+  it("uploads single and multiple images in one multipart request and shows API errors", async () => {
+    const uploadedBatches: File[][] = [];
+    let failNextUpload = false;
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url === "/api/dashboard") {
+          return new Response(JSON.stringify(sampleDashboard), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url === "/api/ingest/file" && init?.method === "POST") {
+          const form = init.body as FormData;
+          const files = form
+            .getAll("file")
+            .filter((entry): entry is File => entry instanceof File);
+          uploadedBatches.push(files);
+          if (failNextUpload) {
+            return new Response(
+              JSON.stringify({
+                error: "invalid",
+                message: "too many files in one upload (max 20)",
+              }),
+              {
+                status: 400,
+                headers: { "content-type": "application/json" },
+              },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              event_id: 99,
+              detected_kind: "image_document",
+              status: "succeeded",
+              import_report: null,
+              moneytree_sync_todo_closed: false,
+              runway_summary: null,
+              document: sampleDashboard.recent_documents[0],
+              event: {
+                ...sampleDashboard.recent_events[0],
+                id: 99,
+                event_type: "file_image",
+                summary: "書類登録完了: 水道局（連携 2 件中 0 件失敗）",
+                status: "succeeded",
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      },
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { container } = render(App);
+
+    await waitFor(() => {
+      expect(screen.getByText("¥135,000")).toBeTruthy();
+    });
+
+    const input = container.querySelector(
+      "#intake-file",
+    ) as HTMLInputElement | null;
+    expect(input).toBeTruthy();
+    expect(input?.multiple).toBe(true);
+    expect(input?.accept).toContain(".jpg");
+    expect(input?.accept).toContain(".webp");
+
+    // 1. Multi-image selection via input + submit button
+    const img1 = new File([new Uint8Array([0xff, 0xd8, 0xff])], "page1.jpg", {
+      type: "image/jpeg",
+    });
+    const img2 = new File(
+      [new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])],
+      "page2.png",
+      { type: "image/png" },
+    );
+    Object.defineProperty(input, "files", {
+      value: [img1, img2],
+      configurable: true,
+    });
+    await fireEvent.change(input!);
+    expect(screen.getByText(/選択中: 2 件/)).toBeTruthy();
+
+    const submitBtn = screen.getByRole("button", { name: "取り込む" });
+    await fireEvent.click(submitBtn);
+
+    await waitFor(() => {
+      expect(uploadedBatches.length).toBe(1);
+    });
+    expect(uploadedBatches[0].map((f) => f.name)).toEqual([
+      "page1.jpg",
+      "page2.png",
+    ]);
+    await waitFor(() => {
+      expect(screen.getByRole("status").textContent).toContain(
+        "書類登録完了: 水道局",
+      );
+    });
+
+    // 2. Multi-image drop sends one bundled request
+    const formEl = container.querySelector("form.drop-zone")!;
+    const img3 = new File([new Uint8Array([0xff, 0xd8, 0xff])], "drop1.jpg", {
+      type: "image/jpeg",
+    });
+    const img4 = new File([new Uint8Array([0xff, 0xd8, 0xff])], "drop2.webp", {
+      type: "image/webp",
+    });
+    await fireEvent.drop(formEl, {
+      dataTransfer: { files: [img3, img4] },
+    });
+
+    await waitFor(() => {
+      expect(uploadedBatches.length).toBe(2);
+    });
+    expect(uploadedBatches[1].map((f) => f.name)).toEqual([
+      "drop1.jpg",
+      "drop2.webp",
+    ]);
+
+    // 3. Server 400 error displays alert banner
+    failNextUpload = true;
+    await fireEvent.drop(formEl, {
+      dataTransfer: { files: [img1] },
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain(
+        "too many files in one upload (max 20)",
+      );
+    });
+  });
 });

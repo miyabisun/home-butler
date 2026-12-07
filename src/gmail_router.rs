@@ -502,6 +502,7 @@ impl Orchestrator {
                     }
                 }
             }
+            DetectedFileKind::ImageDocument => Ok((None, false)),
         }
     }
 

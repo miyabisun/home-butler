@@ -109,6 +109,44 @@ async fn layout_1440x900(page: Arc<Page>, server: Arc<Server>) {
     assert_no_horizontal_overflow(&page, "1440x900 light overview").await;
     maybe_capture(&page, "overview-1440-light.png").await;
 
+    // Multi-image drop upload in real browser -> succeeds and shows status banner
+    page.js(
+        r"
+        const dt = new DataTransfer();
+        dt.items.add(new File([new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])], 'photo-1.jpg', { type: 'image/jpeg' }));
+        dt.items.add(new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])], 'photo-2.png', { type: 'image/png' }));
+        const form = document.querySelector('form.drop-zone');
+        form.dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
+        ",
+        json!(null),
+    )
+    .await;
+    page.until(
+        "multi-image upload completed with status banner",
+        "return document.querySelector('.status-banner')?.innerText.includes('書類登録完了: 電力会社');",
+        json!(null),
+    )
+    .await;
+
+    // Invalid mixed upload -> shows alert error banner
+    page.js(
+        r"
+        const dt = new DataTransfer();
+        dt.items.add(new File([new Uint8Array([0xff, 0xd8, 0xff, 0xe0])], 'p1.jpg', { type: 'image/jpeg' }));
+        dt.items.add(new File([new TextEncoder().encode('%PDF-1.7\nbody')], 'doc.pdf', { type: 'application/pdf' }));
+        const form = document.querySelector('form.drop-zone');
+        form.dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
+        ",
+        json!(null),
+    )
+    .await;
+    page.until(
+        "mixed upload rejected with error banner",
+        "return document.querySelector('.alert-banner')?.innerText.includes('取り込みエラー');",
+        json!(null),
+    )
+    .await;
+
     page.js(
         "document.getElementById('tab-history').click();",
         json!(null),
@@ -183,6 +221,7 @@ async fn layout_320x640_and_keyboard(page: Arc<Page>, server: Arc<Server>) {
     page.look("light", 320, 640).await;
     set_theme(&page, "light").await;
     assert_no_horizontal_overflow(&page, "320x640 light overview").await;
+    maybe_capture(&page, "overview-320-light.png").await;
 
     // Keyboard tab navigation (ArrowRight on tablist switches to History)
     page.js(

@@ -8,23 +8,39 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Multipart, Path, Query, State},
     http::StatusCode,
     routing::{get, patch, post},
 };
 use home_butler::{
-    clients::{BoxFuture, MarketQuote, MarketQuoteProvider},
+    clients::{BoxFuture, MarketQuote, MarketQuoteProvider, SHOEBOX_UPLOAD_TIMEOUT},
     config::Config,
     db::Store,
     domain::{
-        BankRunway, MONEYTREE_SYNC_EXTERNAL_KEY, MoneyLedgerBill, MoneyLedgerHolding,
-        MoneyLedgerImportReport, RunwayEvent, RunwayReport, ShoeboxDocument, TodoItem,
+        BankRunway, MAX_UPLOAD_BYTES, MAX_UPLOAD_PHOTO_PAGES, MONEYTREE_SYNC_EXTERNAL_KEY,
+        MoneyLedgerBill, MoneyLedgerHolding, MoneyLedgerImportReport, RunwayEvent, RunwayReport,
+        ShoeboxDocument, TodoItem, UploadedFilePart, ordered_parts_sha256_hex,
         parse_timestamp_or_date,
     },
     orchestrator::Orchestrator,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+
+#[derive(Debug, Clone)]
+struct RecordedShoeboxPart {
+    bytes: Vec<u8>,
+    filename: Option<String>,
+    content_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RecordedShoeboxUpload {
+    parts: Vec<RecordedShoeboxPart>,
+    filename: Option<String>,
+    source: Option<String>,
+    external_key: Option<String>,
+}
 
 #[derive(Default)]
 struct MockState {
@@ -49,6 +65,7 @@ struct MockState {
     shoebox_next_upload_doc: Mutex<Option<ShoeboxDocument>>,
     shoebox_docs: Mutex<Vec<ShoeboxDocument>>,
     shoebox_last_updated_since: Mutex<Option<String>>,
+    shoebox_uploads: Mutex<Vec<RecordedShoeboxUpload>>,
 }
 
 async fn spawn_mock_services(state: Arc<MockState>) -> (String, String, String) {
@@ -245,7 +262,36 @@ fn shoebox_mock_router(state: Arc<MockState>) -> Router {
                     Json(filtered)
                 },
             )
-            .post(|State(s): State<Arc<MockState>>| async move {
+            .post(|State(s): State<Arc<MockState>>, mut mp: Multipart| async move {
+                let mut rec = RecordedShoeboxUpload::default();
+                while let Ok(Some(field)) = mp.next_field().await {
+                    match field.name() {
+                        Some("file") => {
+                            let filename = field.file_name().map(str::to_owned);
+                            let content_type = field.content_type().map(str::to_owned);
+                            let bytes = field.bytes().await.unwrap_or_default().to_vec();
+                            rec.parts.push(RecordedShoeboxPart {
+                                bytes,
+                                filename,
+                                content_type,
+                            });
+                        }
+                        Some("filename") => {
+                            rec.filename = field.text().await.ok();
+                        }
+                        Some("source") => {
+                            rec.source = field.text().await.ok();
+                        }
+                        Some("external_key") => {
+                            rec.external_key = field.text().await.ok();
+                        }
+                        _ => {}
+                    }
+                }
+                s.shoebox_uploads
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(rec);
                 s.shoebox_upload_calls.fetch_add(1, Ordering::SeqCst);
                 let doc = s
                     .shoebox_next_upload_doc
@@ -268,7 +314,8 @@ fn shoebox_mock_router(state: Arc<MockState>) -> Router {
                         updated_at: Some("2026-05-10T09:00:00Z".to_owned()),
                     });
                 (StatusCode::CREATED, Json(doc))
-            }),
+            })
+            .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES + 2 * 1024 * 1024)),
         )
         .with_state(state)
 }
@@ -843,5 +890,281 @@ async fn http_multipart_ingest_dashboard_and_mcp_endpoints_work() {
         mcp_resp.status().is_success(),
         "MCP initialize should succeed: {}",
         mcp_resp.status()
+    );
+}
+
+#[tokio::test]
+async fn http_image_ingest_forwards_single_and_twenty_page_images() {
+    assert!(
+        SHOEBOX_UPLOAD_TIMEOUT >= std::time::Duration::from_secs(90),
+        "shoebox upload timeout must be at least 90s for multi-page photo conversion + LLM"
+    );
+
+    let mock = Arc::new(MockState::default());
+    let (ml, todo, sb) = spawn_mock_services(Arc::clone(&mock)).await;
+    let orch = build_orchestrator(ml, todo, sb);
+    let app_url = serve_router(home_butler::app(&orch)).await;
+    let client = reqwest::Client::new();
+
+    let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46];
+
+    // 1. Single JPEG upload -> forwarded to shoebox, routed to todo-list + money-ledger.
+    let single_form = reqwest::multipart::Form::new()
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(jpeg.clone()).file_name("bill-p1.jpg"),
+        )
+        .text("source", "web");
+    let single_resp = client
+        .post(format!("{app_url}/api/ingest/file"))
+        .multipart(single_form)
+        .send()
+        .await
+        .expect("single image ingest");
+    assert_eq!(single_resp.status(), StatusCode::OK);
+    let single_body: Value = single_resp.json().await.expect("single image json");
+    assert_eq!(single_body["detected_kind"], json!("image_document"));
+    assert_eq!(single_body["status"], json!("succeeded"));
+    assert_eq!(single_body["event"]["event_type"], json!("file_image"));
+    assert_eq!(mock.shoebox_upload_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.todo_post_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.bills_post_calls.load(Ordering::SeqCst), 1);
+
+    // 2. 20-page upload succeeds.
+    let mut twenty_form = reqwest::multipart::Form::new().text("source", "web");
+    for i in 0..MAX_UPLOAD_PHOTO_PAGES {
+        twenty_form = twenty_form.part(
+            "file",
+            reqwest::multipart::Part::bytes(jpeg.clone()).file_name(format!("p{i}.jpg")),
+        );
+    }
+    let twenty_resp = client
+        .post(format!("{app_url}/api/ingest/file"))
+        .multipart(twenty_form)
+        .send()
+        .await
+        .expect("20-page upload");
+    assert_eq!(twenty_resp.status(), StatusCode::OK);
+    let uploads = mock
+        .shoebox_uploads
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_eq!(uploads.last().map(|u| u.parts.len()), Some(20));
+}
+
+#[tokio::test]
+async fn http_multi_image_ingest_preserves_order_and_retries_only_incomplete_actions() {
+    let mock = Arc::new(MockState::default());
+    mock.bills_fail_503.store(true, Ordering::SeqCst);
+    let (ml, todo, sb) = spawn_mock_services(Arc::clone(&mock)).await;
+    let orch = build_orchestrator(ml, todo, sb);
+    let app_url = serve_router(home_butler::app(&orch)).await;
+    let client = reqwest::Client::new();
+
+    let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46];
+    let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01];
+    let webp = b"RIFF\x24\x00\x00\x00WEBPVP8 ".to_vec();
+
+    let multi_form = reqwest::multipart::Form::new()
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(jpeg.clone()).file_name("scan-1.jpg"),
+        )
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(png.clone()).file_name("scan-2.png"),
+        )
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(webp.clone()).file_name("scan-3.webp"),
+        )
+        .text("source", "web");
+    let multi_resp = client
+        .post(format!("{app_url}/api/ingest/file"))
+        .multipart(multi_form)
+        .send()
+        .await
+        .expect("multi image ingest");
+    assert_eq!(multi_resp.status(), StatusCode::OK);
+    let multi_body: Value = multi_resp.json().await.expect("multi image json");
+    assert_eq!(multi_body["detected_kind"], json!("image_document"));
+    assert_eq!(multi_body["status"], json!("partial_failure"));
+
+    let expected_digest = ordered_parts_sha256_hex(&[
+        UploadedFilePart {
+            bytes: jpeg.clone(),
+            filename: Some("scan-1.jpg".to_owned()),
+        },
+        UploadedFilePart {
+            bytes: png.clone(),
+            filename: Some("scan-2.png".to_owned()),
+        },
+        UploadedFilePart {
+            bytes: webp.clone(),
+            filename: Some("scan-3.webp".to_owned()),
+        },
+    ]);
+    let expected_key = format!("home-butler:sha256:{expected_digest}");
+
+    {
+        let uploads = mock
+            .shoebox_uploads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(uploads.len(), 1);
+        let multi = &uploads[0];
+        assert_eq!(multi.parts.len(), 3, "all 3 image parts must be forwarded");
+        assert_eq!(multi.parts[0].bytes, jpeg);
+        assert_eq!(multi.parts[0].filename.as_deref(), Some("scan-1.jpg"));
+        assert_eq!(multi.parts[0].content_type.as_deref(), Some("image/jpeg"));
+        assert_eq!(multi.parts[1].bytes, png);
+        assert_eq!(multi.parts[1].filename.as_deref(), Some("scan-2.png"));
+        assert_eq!(multi.parts[1].content_type.as_deref(), Some("image/png"));
+        assert_eq!(multi.parts[2].bytes, webp);
+        assert_eq!(multi.parts[2].filename.as_deref(), Some("scan-3.webp"));
+        assert_eq!(multi.parts[2].content_type.as_deref(), Some("image/webp"));
+        assert_eq!(multi.filename.as_deref(), Some("scan-1.jpg"));
+        assert_eq!(multi.source.as_deref(), Some("web"));
+        assert_eq!(multi.external_key.as_deref(), Some(expected_key.as_str()));
+    }
+
+    let event_id = multi_body["event_id"].as_i64().expect("event_id");
+    assert_eq!(mock.shoebox_upload_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.todo_post_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.bills_post_calls.load(Ordering::SeqCst), 1);
+
+    // Recover money-ledger and retry via HTTP POST /api/events/{id}/retry.
+    mock.bills_fail_503.store(false, Ordering::SeqCst);
+    let retry_resp = client
+        .post(format!("{app_url}/api/events/{event_id}/retry"))
+        .send()
+        .await
+        .expect("retry event");
+    assert_eq!(retry_resp.status(), StatusCode::OK);
+    let retry_body: Value = retry_resp.json().await.expect("retry json");
+    assert_eq!(retry_body["status"], json!("succeeded"));
+    assert_eq!(
+        mock.shoebox_upload_calls.load(Ordering::SeqCst),
+        1,
+        "shoebox upload must NOT be re-executed on retry"
+    );
+    assert_eq!(
+        mock.todo_post_calls.load(Ordering::SeqCst),
+        1,
+        "already-succeeded todo upsert must NOT be re-executed on retry"
+    );
+    assert_eq!(
+        mock.bills_post_calls.load(Ordering::SeqCst),
+        2,
+        "only failed bill upsert should be retried"
+    );
+}
+
+#[tokio::test]
+async fn http_ingest_rejects_empty_over_limit_mixed_and_oversized_uploads_with_400() {
+    let mock = Arc::new(MockState::default());
+    let (ml, todo, sb) = spawn_mock_services(Arc::clone(&mock)).await;
+    let orch = build_orchestrator(ml, todo, sb);
+    let app_url = serve_router(home_butler::app(&orch)).await;
+    let client = reqwest::Client::new();
+
+    let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+
+    // 1. Empty file -> 400
+    let empty_form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(Vec::new()).file_name("empty.jpg"),
+    );
+    let empty_resp = client
+        .post(format!("{app_url}/api/ingest/file"))
+        .multipart(empty_form)
+        .send()
+        .await
+        .expect("empty upload");
+    assert_eq!(empty_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 2. 21 images -> 400
+    let mut too_many = reqwest::multipart::Form::new();
+    for i in 0..=MAX_UPLOAD_PHOTO_PAGES {
+        too_many = too_many.part(
+            "file",
+            reqwest::multipart::Part::bytes(jpeg.clone()).file_name(format!("p{i}.jpg")),
+        );
+    }
+    let too_many_resp = client
+        .post(format!("{app_url}/api/ingest/file"))
+        .multipart(too_many)
+        .send()
+        .await
+        .expect("21-page upload");
+    assert_eq!(too_many_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Mixed image + PDF -> 400
+    let mixed_pdf = reqwest::multipart::Form::new()
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(jpeg.clone()).file_name("p1.jpg"),
+        )
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(b"%PDF-1.7\nbody".to_vec()).file_name("doc.pdf"),
+        );
+    let mixed_pdf_resp = client
+        .post(format!("{app_url}/api/ingest/file"))
+        .multipart(mixed_pdf)
+        .send()
+        .await
+        .expect("mixed pdf upload");
+    assert_eq!(mixed_pdf_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Mixed image + CSV -> 400
+    let mixed_csv = reqwest::multipart::Form::new()
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(jpeg.clone()).file_name("p1.jpg"),
+        )
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes("日付,金額\n2026-05-01,-100\n".as_bytes().to_vec())
+                .file_name("mt.csv"),
+        );
+    let mixed_csv_resp = client
+        .post(format!("{app_url}/api/ingest/file"))
+        .multipart(mixed_csv)
+        .send()
+        .await
+        .expect("mixed csv upload");
+    assert_eq!(mixed_csv_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 5. Total payload > 50 MiB -> 400
+    let mut big_a = vec![0xFF, 0xD8, 0xFF, 0xE0];
+    big_a.resize(26 * 1024 * 1024, 0xAA);
+    let mut big_b = vec![0xFF, 0xD8, 0xFF, 0xE0];
+    big_b.resize(25 * 1024 * 1024, 0xBB);
+    let oversized_form = reqwest::multipart::Form::new()
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(big_a).file_name("a.jpg"),
+        )
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(big_b).file_name("b.jpg"),
+        );
+    let oversized_resp = client
+        .post(format!("{app_url}/api/ingest/file"))
+        .multipart(oversized_form)
+        .send()
+        .await
+        .expect("oversized upload");
+    assert_eq!(
+        oversized_resp.status(),
+        StatusCode::BAD_REQUEST,
+        "uploads exceeding 50 MiB total must return HTTP 400"
+    );
+
+    assert_eq!(
+        mock.shoebox_upload_calls.load(Ordering::SeqCst),
+        0,
+        "rejected uploads must never reach shoebox"
     );
 }

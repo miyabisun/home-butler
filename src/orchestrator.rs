@@ -12,15 +12,15 @@ use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{
-    clients::{DownstreamClients, MarketQuoteProvider},
+    clients::{DownstreamClients, MarketQuoteProvider, ShoeboxUploadPart},
     config::Config,
     db::{EventAction, EventWithActions, Store},
     domain::{
         DetectedFileKind, HOME_BUTLER_SOURCE, MONEYTREE_SYNC_EXTERNAL_KEY, MoneyLedgerImportReport,
         NotificationInput, PlannedAction, RunwayEvent, RunwayReport, ShoeboxDocument,
-        TargetService, TodoItem, detect_file_kind, evaluate_moneytree_sync_reminder, format_yen,
-        is_amount_unknown_bank_notification, plan_shoebox_document_actions, plan_shortfall_sync,
-        sha256_hex,
+        TargetService, TodoItem, UploadedFilePart, classify_upload_batch, detect_image_format,
+        evaluate_moneytree_sync_reminder, format_yen, is_amount_unknown_bank_notification,
+        ordered_parts_sha256_hex, plan_shoebox_document_actions, plan_shortfall_sync, sha256_hex,
     },
     email_classifier::{LlmClassifier, OpenAiLlmClassifier},
     error::Error,
@@ -266,7 +266,7 @@ impl Orchestrator {
         (self.clock)()
     }
 
-    /// Unified intake for Moneytree CSV/XLSX, `MoneyForward` CSV, and PDF documents.
+    /// Unified intake for a single file (Moneytree CSV/XLSX, `MoneyForward` CSV, PDF, or image).
     ///
     /// # Errors
     /// Returns `Error::Invalid` for unrecognized/empty files or `Error::Downstream` if the primary
@@ -277,22 +277,108 @@ impl Orchestrator {
         filename: Option<&str>,
         source: &str,
     ) -> Result<FileIngestResponse, Error> {
-        let kind = detect_file_kind(&bytes, filename).map_err(Error::Invalid)?;
-        let digest = sha256_hex(&bytes);
-        let safe_filename = sanitize_filename(filename, kind);
+        self.ingest_files(
+            vec![UploadedFilePart {
+                bytes,
+                filename: filename.map(str::to_owned),
+            }],
+            filename,
+            source,
+        )
+        .await
+    }
+
+    /// Unified intake for single-file statements/PDFs or single/multi-page document images.
+    ///
+    /// # Errors
+    /// Returns `Error::Invalid` for invalid/empty/mixed/oversized uploads or `Error::Downstream`
+    /// if the primary ingest upload itself fails.
+    pub async fn ingest_files(
+        &self,
+        parts: Vec<UploadedFilePart>,
+        explicit_filename: Option<&str>,
+        source: &str,
+    ) -> Result<FileIngestResponse, Error> {
+        let kind = classify_upload_batch(&parts).map_err(Error::Invalid)?;
+        let raw_name = explicit_filename
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| parts.first().and_then(|p| p.filename.clone()));
 
         match kind {
             DetectedFileKind::MoneytreeCsv | DetectedFileKind::MoneytreeXlsx => {
-                self.ingest_moneytree(bytes, &safe_filename, source, &digest, kind)
+                let first = parts.into_iter().next().ok_or_else(|| {
+                    Error::Invalid("missing 'file' field in multipart upload".to_owned())
+                })?;
+                let digest = sha256_hex(&first.bytes);
+                let safe_filename = sanitize_filename(raw_name.as_deref(), kind);
+                self.ingest_moneytree(first.bytes, &safe_filename, source, &digest, kind)
                     .await
             }
             DetectedFileKind::MoneyforwardCsv => {
-                self.ingest_moneyforward(bytes, &safe_filename, source, &digest)
+                let first = parts.into_iter().next().ok_or_else(|| {
+                    Error::Invalid("missing 'file' field in multipart upload".to_owned())
+                })?;
+                let digest = sha256_hex(&first.bytes);
+                let safe_filename = sanitize_filename(raw_name.as_deref(), kind);
+                self.ingest_moneyforward(first.bytes, &safe_filename, source, &digest)
                     .await
             }
             DetectedFileKind::PdfDocument => {
-                self.ingest_pdf(bytes, &safe_filename, source, &digest)
-                    .await
+                let first = parts.into_iter().next().ok_or_else(|| {
+                    Error::Invalid("missing 'file' field in multipart upload".to_owned())
+                })?;
+                let digest = sha256_hex(&first.bytes);
+                let safe_filename = sanitize_filename(raw_name.as_deref(), kind);
+                let upload_parts = vec![ShoeboxUploadPart {
+                    bytes: first.bytes,
+                    filename: safe_filename.clone(),
+                    mime_type: "application/pdf",
+                }];
+                self.ingest_shoebox_document(
+                    upload_parts,
+                    &safe_filename,
+                    source,
+                    &digest,
+                    DetectedFileKind::PdfDocument,
+                )
+                .await
+            }
+            DetectedFileKind::ImageDocument => {
+                let digest = ordered_parts_sha256_hex(&parts);
+                let first_ext = parts
+                    .first()
+                    .and_then(|p| detect_image_format(&p.bytes))
+                    .map_or("jpg", crate::domain::ImageFormat::extension);
+                let safe_filename = sanitize_filename_with_fallback(
+                    raw_name.as_deref(),
+                    &format!("document.{first_ext}"),
+                );
+                let mut upload_parts = Vec::with_capacity(parts.len());
+                for (idx, part) in parts.into_iter().enumerate() {
+                    let fmt = detect_image_format(&part.bytes).ok_or_else(|| {
+                        Error::Invalid(
+                            "unsupported image format: expected JPEG, PNG, or WebP".to_owned(),
+                        )
+                    })?;
+                    let fallback = format!("page-{}.{}", idx + 1, fmt.extension());
+                    let part_name =
+                        sanitize_filename_with_fallback(part.filename.as_deref(), &fallback);
+                    upload_parts.push(ShoeboxUploadPart {
+                        bytes: part.bytes,
+                        filename: part_name,
+                        mime_type: fmt.mime_type(),
+                    });
+                }
+                self.ingest_shoebox_document(
+                    upload_parts,
+                    &safe_filename,
+                    source,
+                    &digest,
+                    DetectedFileKind::ImageDocument,
+                )
+                .await
             }
         }
     }
@@ -491,20 +577,42 @@ impl Orchestrator {
         })
     }
 
-    async fn ingest_pdf(
+    async fn ingest_shoebox_document(
         &self,
-        bytes: Vec<u8>,
+        parts: Vec<ShoeboxUploadPart>,
         filename: &str,
         source: &str,
         digest: &str,
+        kind: DetectedFileKind,
     ) -> Result<FileIngestResponse, Error> {
         let ext_key = format!("home-butler:sha256:{digest}");
+        let page_count = parts.len();
+        let (event_type, initial_summary, event_payload) = match kind {
+            DetectedFileKind::ImageDocument => {
+                let summary = if page_count > 1 {
+                    format!("画像書類取り込み: {filename}（{page_count} ページ）")
+                } else {
+                    format!("画像書類取り込み: {filename}")
+                };
+                (
+                    "file_image",
+                    summary,
+                    json!({"filename": filename, "sha256": digest, "page_count": page_count}),
+                )
+            }
+            _ => (
+                "file_pdf",
+                format!("PDF 書類取り込み: {filename}"),
+                json!({"filename": filename, "sha256": digest}),
+            ),
+        };
+
         let event_id = self.store.create_event(
-            "file_pdf",
+            event_type,
             source,
             Some(&ext_key),
-            &format!("PDF 書類取り込み: {filename}"),
-            &json!({"filename": filename, "sha256": digest}),
+            &initial_summary,
+            &event_payload,
             "pending",
         )?;
 
@@ -513,12 +621,12 @@ impl Orchestrator {
             &format!("shoebox:upload:{digest}"),
             TargetService::Shoebox.as_str(),
             "shoebox_upload",
-            &json!({"filename": filename, "external_key": ext_key}),
+            &json!({"filename": filename, "external_key": ext_key, "page_count": page_count}),
         )?;
 
         let doc = match self
             .clients
-            .shoebox_upload_pdf(bytes, filename, source, &ext_key)
+            .shoebox_upload_document(parts, filename, source, &ext_key)
             .await
         {
             Ok(doc) => {
@@ -562,7 +670,7 @@ impl Orchestrator {
 
         Ok(FileIngestResponse {
             event_id,
-            detected_kind: DetectedFileKind::PdfDocument,
+            detected_kind: kind,
             status: status.to_owned(),
             import_report: None,
             moneytree_sync_todo_closed: false,
@@ -1347,7 +1455,12 @@ fn sanitize_filename(raw: Option<&str>, kind: DetectedFileKind) -> String {
         DetectedFileKind::MoneytreeXlsx => "moneytree.xlsx",
         DetectedFileKind::MoneyforwardCsv => "moneyforward.csv",
         DetectedFileKind::PdfDocument => "document.pdf",
+        DetectedFileKind::ImageDocument => "document.jpg",
     };
+    sanitize_filename_with_fallback(raw, fallback)
+}
+
+fn sanitize_filename_with_fallback(raw: Option<&str>, fallback: &str) -> String {
     let Some(name) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return fallback.to_owned();
     };

@@ -64,6 +64,51 @@ fn sample_runway_json() -> serde_json::Value {
     })
 }
 
+fn sample_todos_json() -> serde_json::Value {
+    json!([
+        {
+            "id": "todo-1",
+            "title": "生活費口座 へ 2026-05-26 15:00 までに ¥35,000 入金する",
+            "url": null,
+            "due": "2026-05-26",
+            "source": "home-butler",
+            "external_key": "shortfall:1:7",
+            "done_at": null,
+            "body": "家賃引落の不足分"
+        },
+        {
+            "id": "todo-2",
+            "title": "水道局 の支払い（¥4,500）",
+            "url": "http://127.0.0.1:5001/?doc=42",
+            "due": "2026-05-31",
+            "source": "home-butler",
+            "external_key": "shoebox:doc:42",
+            "done_at": null,
+            "body": "5月分水道料金"
+        }
+    ])
+}
+
+fn sample_documents_json() -> serde_json::Value {
+    json!([
+        {
+            "id": 42,
+            "source_filename": "water.pdf",
+            "display_name": "水道料金請求書.pdf",
+            "doc_type": "utility",
+            "doc_nature": "payment_request",
+            "payment_status": "unpaid",
+            "payment_method": "bank_transfer",
+            "due_date": "2026-05-31",
+            "amount": 4500,
+            "issuer": "水道局",
+            "summary": "5月分水道料金",
+            "created_at": "2026-05-09T09:00:00Z",
+            "updated_at": "2026-05-09T09:00:00Z"
+        }
+    ])
+}
+
 async fn start_mock_downstream() -> String {
     let router = Router::new()
         .route("/api/runway", get(|| async { Json(sample_runway_json()) }))
@@ -84,54 +129,51 @@ async fn start_mock_downstream() -> String {
             "/api/reconciliation/reviews",
             get(|| async { Json(json!([{"id": 1}])) }),
         )
-        .route("/api/bills", get(|| async { Json(json!([])) }))
+        .route(
+            "/api/bills",
+            get(|| async { Json(json!([])) }).post(|| async {
+                (axum::http::StatusCode::CREATED, Json(json!({"id": 10})))
+            }),
+        )
         .route(
             "/api/todos",
-            get(|| async {
-                Json(json!([
-                    {
-                        "id": "todo-1",
-                        "title": "生活費口座 へ 2026-05-26 15:00 までに ¥35,000 入金する",
-                        "url": null,
-                        "due": "2026-05-26",
-                        "source": "home-butler",
-                        "external_key": "shortfall:1:7",
-                        "done_at": null,
-                        "body": "家賃引落の不足分"
-                    },
-                    {
-                        "id": "todo-2",
-                        "title": "水道局 の支払い（¥4,500）",
-                        "url": "http://127.0.0.1:5001/?doc=42",
+            get(|| async { Json(sample_todos_json()) }).post(|| async {
+                (
+                    axum::http::StatusCode::CREATED,
+                    Json(json!({
+                        "id": "todo-99",
+                        "title": "電力会社 の支払い（¥6,200）",
+                        "url": "http://127.0.0.1:5001/?doc=43",
                         "due": "2026-05-31",
                         "source": "home-butler",
-                        "external_key": "shoebox:doc:42",
+                        "external_key": "shoebox:doc:43",
                         "done_at": null,
-                        "body": "5月分水道料金"
-                    }
-                ]))
+                        "body": "5月分電気料金"
+                    })),
+                )
             }),
         )
         .route(
             "/api/documents",
-            get(|| async {
-                Json(json!([
-                    {
-                        "id": 42,
-                        "source_filename": "water.pdf",
-                        "display_name": "水道料金請求書.pdf",
+            get(|| async { Json(sample_documents_json()) }).post(|| async {
+                (
+                    axum::http::StatusCode::CREATED,
+                    Json(json!({
+                        "id": 43,
+                        "source_filename": "photo-1.jpg",
+                        "display_name": "電気料金請求書.pdf",
                         "doc_type": "utility",
                         "doc_nature": "payment_request",
                         "payment_status": "unpaid",
                         "payment_method": "bank_transfer",
                         "due_date": "2026-05-31",
-                        "amount": 4500,
-                        "issuer": "水道局",
-                        "summary": "5月分水道料金",
-                        "created_at": "2026-05-09T09:00:00Z",
-                        "updated_at": "2026-05-09T09:00:00Z"
-                    }
-                ]))
+                        "amount": 6200,
+                        "issuer": "電力会社",
+                        "summary": "5月分電気料金",
+                        "created_at": "2026-05-10T09:00:00Z",
+                        "updated_at": "2026-05-10T09:00:00Z"
+                    })),
+                )
             }),
         );
 

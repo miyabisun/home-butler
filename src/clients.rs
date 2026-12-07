@@ -17,6 +17,16 @@ use crate::{
 };
 
 const CHROME_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+/// Extended HTTP timeout for `shoebox` document uploads (photo-to-PDF conversion + LLM extraction).
+pub const SHOEBOX_UPLOAD_TIMEOUT: Duration = Duration::from_mins(2);
+
+/// One `file` part forwarded to `shoebox` `POST /api/documents`.
+#[derive(Debug, Clone)]
+pub struct ShoeboxUploadPart {
+    pub bytes: Vec<u8>,
+    pub filename: String,
+    pub mime_type: &'static str,
+}
 
 #[derive(Debug, Clone)]
 pub struct DownstreamClients {
@@ -335,7 +345,42 @@ impl DownstreamClients {
         parse_json_response(resp, "todo-list").await
     }
 
-    /// Uploads a PDF document to `shoebox`.
+    /// Uploads one PDF or one-or-more image `file` parts to `shoebox`.
+    ///
+    /// # Errors
+    /// Returns an error on connection failure, invalid MIME type, or non-2xx response.
+    pub async fn shoebox_upload_document(
+        &self,
+        parts: Vec<ShoeboxUploadPart>,
+        filename: &str,
+        source: &str,
+        external_key: &str,
+    ) -> Result<ShoeboxDocument, String> {
+        let base = Self::require_url(self.config.shoebox_url.as_deref(), "SHOEBOX_URL")?;
+        let mut form = multipart::Form::new();
+        for item in parts {
+            let part = multipart::Part::bytes(item.bytes)
+                .file_name(item.filename)
+                .mime_str(item.mime_type)
+                .map_err(|e| format!("invalid upload mime {}: {e}", item.mime_type))?;
+            form = form.part("file", part);
+        }
+        form = form
+            .text("filename", filename.to_owned())
+            .text("source", source.to_owned())
+            .text("external_key", external_key.to_owned());
+        let resp = self
+            .http
+            .post(format!("{base}/api/documents"))
+            .timeout(SHOEBOX_UPLOAD_TIMEOUT)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| format!("shoebox upload failed: {e}"))?;
+        parse_json_response(resp, "shoebox").await
+    }
+
+    /// Uploads a single PDF document to `shoebox`.
     ///
     /// # Errors
     /// Returns an error on connection failure or non-2xx response.
@@ -346,24 +391,17 @@ impl DownstreamClients {
         source: &str,
         external_key: &str,
     ) -> Result<ShoeboxDocument, String> {
-        let base = Self::require_url(self.config.shoebox_url.as_deref(), "SHOEBOX_URL")?;
-        let part = multipart::Part::bytes(bytes)
-            .file_name(filename.to_owned())
-            .mime_str("application/pdf")
-            .map_err(|e| format!("invalid pdf mime: {e}"))?;
-        let form = multipart::Form::new()
-            .part("file", part)
-            .text("filename", filename.to_owned())
-            .text("source", source.to_owned())
-            .text("external_key", external_key.to_owned());
-        let resp = self
-            .http
-            .post(format!("{base}/api/documents"))
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|e| format!("shoebox upload failed: {e}"))?;
-        parse_json_response(resp, "shoebox").await
+        self.shoebox_upload_document(
+            vec![ShoeboxUploadPart {
+                bytes,
+                filename: filename.to_owned(),
+                mime_type: "application/pdf",
+            }],
+            filename,
+            source,
+            external_key,
+        )
+        .await
     }
 
     /// Lists documents from `shoebox` with optional `updated_since` cursor and `limit`.

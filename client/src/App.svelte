@@ -7,7 +7,7 @@
     triggerGmailSync,
     triggerReconcileCheck,
     triggerShoeboxSync,
-    uploadFile,
+    uploadFiles,
     type DashboardResponse,
     type FileIngestResponse,
   } from "./lib/api";
@@ -46,11 +46,14 @@
     }
   }
 
-  async function handleUpload(file: File) {
+  async function handleUpload(files: File[]) {
+    if (files.length === 0) {
+      return;
+    }
     busyAction = "upload";
     ingestError = null;
     try {
-      lastIngest = await uploadFile(file);
+      lastIngest = await uploadFiles(files);
       await loadDashboard();
     } catch (err) {
       ingestError =
@@ -309,7 +312,7 @@
           {busyAction}
           {lastIngest}
           {ingestError}
-          onUpload={(file) => void handleUpload(file)}
+          onUpload={(files) => void handleUpload(files)}
           onReconcileCheck={() => void handleReconcileCheck()}
           onShoeboxSync={() => void handleShoeboxSync()}
           onRefresh={() => void loadDashboard()}

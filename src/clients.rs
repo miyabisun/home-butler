@@ -1,0 +1,438 @@
+//! HTTP clients for downstream services (`money-ledger`, `todo-list`, `shoebox`)
+//! and public market quote fetching behind an injectable trait.
+
+use std::{future::Future, pin::Pin, time::Duration};
+
+use reqwest::{Client, multipart};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+use crate::{
+    config::Config,
+    domain::{
+        MoneyLedgerBill, MoneyLedgerHolding, MoneyLedgerImportReport, RunwayReport,
+        ShoeboxDocument, TodoItem,
+    },
+};
+
+const CHROME_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+
+#[derive(Debug, Clone)]
+pub struct DownstreamClients {
+    http: Client,
+    config: Config,
+}
+
+impl DownstreamClients {
+    /// Builds HTTP clients from runtime config.
+    ///
+    /// # Errors
+    /// Returns an error if the underlying TLS/HTTP client cannot be initialized.
+    pub fn new(config: Config) -> Result<Self, String> {
+        let http = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .user_agent(CHROME_USER_AGENT)
+            .build()
+            .map_err(|e| format!("failed to build HTTP client: {e}"))?;
+        Ok(Self { http, config })
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    fn require_url<'a>(opt: Option<&'a str>, name: &str) -> Result<&'a str, String> {
+        opt.ok_or_else(|| format!("{name} is not configured"))
+    }
+
+    /// Forwards a Moneytree CSV/XLSX upload to `money-ledger`.
+    ///
+    /// # Errors
+    /// Returns an error on connection failure or non-2xx response.
+    pub async fn money_ledger_import_moneytree(
+        &self,
+        bytes: Vec<u8>,
+        filename: &str,
+    ) -> Result<MoneyLedgerImportReport, String> {
+        let base = Self::require_url(self.config.money_ledger_url.as_deref(), "MONEY_LEDGER_URL")?;
+        self.post_statement_import(&format!("{base}/api/import/moneytree"), bytes, filename)
+            .await
+    }
+
+    /// Forwards a `MoneyForward` CSV upload to `money-ledger`.
+    ///
+    /// # Errors
+    /// Returns an error on connection failure or non-2xx response.
+    pub async fn money_ledger_import_moneyforward(
+        &self,
+        bytes: Vec<u8>,
+        filename: &str,
+    ) -> Result<MoneyLedgerImportReport, String> {
+        let base = Self::require_url(self.config.money_ledger_url.as_deref(), "MONEY_LEDGER_URL")?;
+        self.post_statement_import(&format!("{base}/api/import/moneyforward"), bytes, filename)
+            .await
+    }
+
+    async fn post_statement_import(
+        &self,
+        url: &str,
+        bytes: Vec<u8>,
+        filename: &str,
+    ) -> Result<MoneyLedgerImportReport, String> {
+        let part = multipart::Part::bytes(bytes).file_name(filename.to_owned());
+        let form = multipart::Form::new().part("file", part);
+        let resp = self
+            .http
+            .post(url)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| format!("money-ledger request failed: {e}"))?;
+        parse_json_response(resp, "money-ledger").await
+    }
+
+    /// Fetches cashflow runway report from `money-ledger`.
+    ///
+    /// # Errors
+    /// Returns an error on connection failure or non-2xx response.
+    pub async fn money_ledger_get_runway(&self) -> Result<RunwayReport, String> {
+        let base = Self::require_url(self.config.money_ledger_url.as_deref(), "MONEY_LEDGER_URL")?;
+        let resp = self
+            .http
+            .get(format!("{base}/api/runway"))
+            .send()
+            .await
+            .map_err(|e| format!("money-ledger runway failed: {e}"))?;
+        parse_json_response(resp, "money-ledger").await
+    }
+
+    /// Fetches scheduled bills from `money-ledger`.
+    ///
+    /// # Errors
+    /// Returns an error on connection failure or non-2xx response.
+    pub async fn money_ledger_list_scheduled_bills(&self) -> Result<Vec<MoneyLedgerBill>, String> {
+        let base = Self::require_url(self.config.money_ledger_url.as_deref(), "MONEY_LEDGER_URL")?;
+        let resp = self
+            .http
+            .get(format!("{base}/api/bills"))
+            .query(&[("status", "scheduled")])
+            .send()
+            .await
+            .map_err(|e| format!("money-ledger bills failed: {e}"))?;
+        parse_json_response(resp, "money-ledger").await
+    }
+
+    /// Fetches reconciliation review items from `money-ledger`.
+    ///
+    /// # Errors
+    /// Returns an error on connection failure or non-2xx response.
+    pub async fn money_ledger_list_reviews(&self) -> Result<Vec<Value>, String> {
+        let base = Self::require_url(self.config.money_ledger_url.as_deref(), "MONEY_LEDGER_URL")?;
+        let resp = self
+            .http
+            .get(format!("{base}/api/reconciliation/reviews"))
+            .send()
+            .await
+            .map_err(|e| format!("money-ledger reviews failed: {e}"))?;
+        parse_json_response(resp, "money-ledger").await
+    }
+
+    /// Upserts a bill into `money-ledger`.
+    ///
+    /// # Errors
+    /// Returns an error on connection failure or non-2xx response.
+    pub async fn money_ledger_upsert_bill(&self, payload: &Value) -> Result<Value, String> {
+        let base = Self::require_url(self.config.money_ledger_url.as_deref(), "MONEY_LEDGER_URL")?;
+        let resp = self
+            .http
+            .post(format!("{base}/api/bills"))
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| format!("money-ledger upsert bill failed: {e}"))?;
+        parse_json_response(resp, "money-ledger").await
+    }
+
+    /// Lists securities holdings from `money-ledger`.
+    ///
+    /// # Errors
+    /// Returns an error on connection failure or non-2xx response.
+    pub async fn money_ledger_list_holdings(&self) -> Result<Vec<MoneyLedgerHolding>, String> {
+        let base = Self::require_url(self.config.money_ledger_url.as_deref(), "MONEY_LEDGER_URL")?;
+        let resp = self
+            .http
+            .get(format!("{base}/api/holdings"))
+            .send()
+            .await
+            .map_err(|e| format!("money-ledger holdings failed: {e}"))?;
+        parse_json_response(resp, "money-ledger").await
+    }
+
+    /// Upserts a market price into `money-ledger`.
+    ///
+    /// # Errors
+    /// Returns an error on connection failure or non-2xx response.
+    pub async fn money_ledger_upsert_market_price(&self, payload: &Value) -> Result<Value, String> {
+        let base = Self::require_url(self.config.money_ledger_url.as_deref(), "MONEY_LEDGER_URL")?;
+        let resp = self
+            .http
+            .post(format!("{base}/api/market-prices"))
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| format!("money-ledger market-prices failed: {e}"))?;
+        parse_json_response(resp, "money-ledger").await
+    }
+
+    /// Upserts a `ToDo` item into `todo-list`.
+    ///
+    /// # Errors
+    /// Returns an error on connection failure or non-2xx response.
+    pub async fn todo_list_upsert(&self, payload: &Value) -> Result<TodoItem, String> {
+        let base = Self::require_url(self.config.todo_list_url.as_deref(), "TODO_LIST_URL")?;
+        let resp = self
+            .http
+            .post(format!("{base}/api/todos"))
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| format!("todo-list upsert failed: {e}"))?;
+        parse_json_response(resp, "todo-list").await
+    }
+
+    /// Lists `ToDo` items from `todo-list`.
+    ///
+    /// # Errors
+    /// Returns an error on connection failure or non-2xx response.
+    pub async fn todo_list_list(
+        &self,
+        done: Option<bool>,
+        external_key: Option<&str>,
+        source: Option<&str>,
+    ) -> Result<Vec<TodoItem>, String> {
+        let base = Self::require_url(self.config.todo_list_url.as_deref(), "TODO_LIST_URL")?;
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if let Some(d) = done {
+            params.push(("done", d.to_string()));
+        }
+        if let Some(k) = external_key {
+            params.push(("external_key", k.to_owned()));
+        }
+        if let Some(s) = source {
+            params.push(("source", s.to_owned()));
+        }
+        let resp = self
+            .http
+            .get(format!("{base}/api/todos"))
+            .query(&params)
+            .send()
+            .await
+            .map_err(|e| format!("todo-list list failed: {e}"))?;
+        parse_json_response(resp, "todo-list").await
+    }
+
+    /// Marks an existing `ToDo` item as completed (`done: true`).
+    ///
+    /// # Errors
+    /// Returns an error on connection failure or non-2xx response.
+    pub async fn todo_list_complete(&self, id: &str) -> Result<TodoItem, String> {
+        let base = Self::require_url(self.config.todo_list_url.as_deref(), "TODO_LIST_URL")?;
+        let resp = self
+            .http
+            .patch(format!("{base}/api/todos/{id}"))
+            .json(&json!({"done": true}))
+            .send()
+            .await
+            .map_err(|e| format!("todo-list complete failed: {e}"))?;
+        parse_json_response(resp, "todo-list").await
+    }
+
+    /// Uploads a PDF document to `shoebox`.
+    ///
+    /// # Errors
+    /// Returns an error on connection failure or non-2xx response.
+    pub async fn shoebox_upload_pdf(
+        &self,
+        bytes: Vec<u8>,
+        filename: &str,
+        source: &str,
+        external_key: &str,
+    ) -> Result<ShoeboxDocument, String> {
+        let base = Self::require_url(self.config.shoebox_url.as_deref(), "SHOEBOX_URL")?;
+        let part = multipart::Part::bytes(bytes)
+            .file_name(filename.to_owned())
+            .mime_str("application/pdf")
+            .map_err(|e| format!("invalid pdf mime: {e}"))?;
+        let form = multipart::Form::new()
+            .part("file", part)
+            .text("filename", filename.to_owned())
+            .text("source", source.to_owned())
+            .text("external_key", external_key.to_owned());
+        let resp = self
+            .http
+            .post(format!("{base}/api/documents"))
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| format!("shoebox upload failed: {e}"))?;
+        parse_json_response(resp, "shoebox").await
+    }
+
+    /// Lists documents from `shoebox` with optional `updated_since` cursor and `limit`.
+    ///
+    /// # Errors
+    /// Returns an error on connection failure or non-2xx response.
+    pub async fn shoebox_list_documents(
+        &self,
+        updated_since: Option<&str>,
+        limit: Option<i64>,
+    ) -> Result<Vec<ShoeboxDocument>, String> {
+        let base = Self::require_url(self.config.shoebox_url.as_deref(), "SHOEBOX_URL")?;
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if let Some(since) = updated_since.filter(|s| !s.trim().is_empty()) {
+            params.push(("updated_since", since.to_owned()));
+        }
+        if let Some(n) = limit {
+            params.push(("limit", n.to_string()));
+        }
+        let resp = self
+            .http
+            .get(format!("{base}/api/documents"))
+            .query(&params)
+            .send()
+            .await
+            .map_err(|e| format!("shoebox list failed: {e}"))?;
+        parse_json_response(resp, "shoebox").await
+    }
+}
+
+async fn parse_json_response<T: for<'de> Deserialize<'de>>(
+    resp: reqwest::Response,
+    service: &str,
+) -> Result<T, String> {
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("{service} read body failed: {e}"))?;
+    if !status.is_success() {
+        let snippet: String = text.chars().take(240).collect();
+        return Err(format!("{service} HTTP {status}: {snippet}"));
+    }
+    serde_json::from_str(&text).map_err(|e| {
+        format!(
+            "{service} invalid JSON ({e}): {}",
+            &text[..text.len().min(160)]
+        )
+    })
+}
+
+// ---- Market quote provider trait ----
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarketQuote {
+    pub symbol: String,
+    pub price: f64,
+    pub currency: String,
+    pub fx_rate_jpy: f64,
+    pub as_of: String,
+}
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+pub trait MarketQuoteProvider: Send + Sync {
+    fn fetch_quote<'a>(
+        &'a self,
+        symbol: &'a str,
+        asset_kind: &'a str,
+        currency: &'a str,
+    ) -> BoxFuture<'a, Result<MarketQuote, String>>;
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpMarketQuoteProvider {
+    http: Client,
+}
+
+impl HttpMarketQuoteProvider {
+    /// Creates a public HTTP market quote provider using latest Chrome User-Agent.
+    ///
+    /// # Errors
+    /// Returns an error if the HTTP client cannot be built.
+    pub fn new() -> Result<Self, String> {
+        let http = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(20))
+            .user_agent(CHROME_USER_AGENT)
+            .build()
+            .map_err(|e| format!("failed to build market HTTP client: {e}"))?;
+        Ok(Self { http })
+    }
+
+    async fn fetch_yahoo_price(&self, yahoo_symbol: &str) -> Result<(f64, String), String> {
+        let url = format!(
+            "https://query1.finance.yahoo.com/v8/finance/chart/{yahoo_symbol}?interval=1d&range=5d"
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("quote fetch {yahoo_symbol} failed: {e}"))?;
+        let v: Value = parse_json_response(resp, "market_data").await?;
+        let meta = v
+            .pointer("/chart/result/0/meta")
+            .ok_or_else(|| format!("missing chart meta for {yahoo_symbol}"))?;
+        let price = meta
+            .get("regularMarketPrice")
+            .and_then(Value::as_f64)
+            .or_else(|| meta.get("chartPreviousClose").and_then(Value::as_f64))
+            .ok_or_else(|| format!("missing price for {yahoo_symbol}"))?;
+        let as_of = meta
+            .get("regularMarketTime")
+            .and_then(Value::as_i64)
+            .and_then(|ts| OffsetDateTime::from_unix_timestamp(ts).ok())
+            .and_then(|dt| dt.format(&Rfc3339).ok())
+            .unwrap_or_else(|| {
+                OffsetDateTime::now_utc()
+                    .format(&Rfc3339)
+                    .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
+            });
+        Ok((price, as_of))
+    }
+}
+
+impl MarketQuoteProvider for HttpMarketQuoteProvider {
+    fn fetch_quote<'a>(
+        &'a self,
+        symbol: &'a str,
+        asset_kind: &'a str,
+        currency: &'a str,
+    ) -> BoxFuture<'a, Result<MarketQuote, String>> {
+        Box::pin(async move {
+            let query_symbol = if asset_kind == "jp_stock" && !symbol.contains('.') {
+                format!("{symbol}.T")
+            } else {
+                symbol.to_owned()
+            };
+            let (price, as_of) = self.fetch_yahoo_price(&query_symbol).await?;
+            let fx_rate_jpy = if currency.eq_ignore_ascii_case("JPY") {
+                1.0
+            } else {
+                let pair = format!("{}JPY=X", currency.to_ascii_uppercase());
+                let (rate, _) = self.fetch_yahoo_price(&pair).await?;
+                rate
+            };
+            Ok(MarketQuote {
+                symbol: symbol.to_owned(),
+                price,
+                currency: currency.to_ascii_uppercase(),
+                fx_rate_jpy,
+                as_of,
+            })
+        })
+    }
+}

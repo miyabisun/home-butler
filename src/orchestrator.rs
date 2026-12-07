@@ -1,0 +1,1241 @@
+//! Core orchestration workflows: file ingestion, Moneytree sync reminder checks,
+//! Shoebox document routing, cashflow shortfall `ToDo` sync, daily market price sync,
+//! notification intake, dashboard aggregation, and idempotent event retry.
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
+
+use serde::Serialize;
+use serde_json::{Value, json};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+use crate::{
+    clients::{DownstreamClients, MarketQuoteProvider},
+    config::Config,
+    db::{EventAction, EventWithActions, Store},
+    domain::{
+        DetectedFileKind, HOME_BUTLER_SOURCE, MONEYTREE_SYNC_EXTERNAL_KEY, MoneyLedgerImportReport,
+        NotificationInput, PlannedAction, RunwayEvent, RunwayReport, ShoeboxDocument,
+        TargetService, TodoItem, detect_file_kind, evaluate_moneytree_sync_reminder, format_yen,
+        is_amount_unknown_bank_notification, plan_shoebox_document_actions, plan_shortfall_sync,
+        sha256_hex,
+    },
+    error::Error,
+};
+
+pub type Clock = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
+
+#[derive(Clone)]
+pub struct Orchestrator {
+    store: Arc<Store>,
+    clients: DownstreamClients,
+    quotes: Arc<dyn MarketQuoteProvider>,
+    clock: Clock,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RunwaySyncSummary {
+    pub event_id: Option<i64>,
+    pub has_shortfall: bool,
+    pub shortfall_count: usize,
+    pub free_cash_yen: i64,
+    pub upserted_shortfalls: usize,
+    pub resolved_shortfalls: usize,
+    pub failed_actions: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FileIngestResponse {
+    pub event_id: i64,
+    pub detected_kind: DetectedFileKind,
+    pub status: String,
+    pub import_report: Option<MoneyLedgerImportReport>,
+    pub moneytree_sync_todo_closed: bool,
+    pub runway_summary: Option<RunwaySyncSummary>,
+    pub document: Option<ShoeboxDocument>,
+    pub event: EventWithActions,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReconcileCheckResponse {
+    pub event_id: i64,
+    pub status: String,
+    pub reminder_triggered: bool,
+    pub reminder_reason: Option<String>,
+    pub runway_summary: RunwaySyncSummary,
+    pub event: EventWithActions,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ShoeboxSyncResponse {
+    pub event_id: Option<i64>,
+    pub processed_documents: usize,
+    pub actions_succeeded: usize,
+    pub actions_failed: usize,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MarketSyncResponse {
+    pub event_id: i64,
+    pub status: String,
+    pub holdings_checked: usize,
+    pub updated: usize,
+    pub failed: usize,
+    pub event: EventWithActions,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NotificationIngestResponse {
+    pub event_id: i64,
+    pub stale_balance_flagged: bool,
+    pub account_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ServiceHealth {
+    pub money_ledger: String,
+    pub todo_list: String,
+    pub shoebox: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ShortfallItem {
+    pub account_id: i64,
+    pub account_name: String,
+    pub bill_id: i64,
+    pub title: String,
+    pub amount_yen: i64,
+    pub shortfall_yen: i64,
+    pub funding_deadline_at: String,
+    pub retry_deadline_at: Option<String>,
+    pub shortfall_key: String,
+    pub evidence_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DashboardRunway {
+    pub total_bank_cash_yen: i64,
+    pub scheduled_bills_yen: i64,
+    pub unbilled_card_spend_yen: i64,
+    pub free_cash_yen: i64,
+    pub last_reconciled_at: Option<String>,
+    pub has_shortfall: bool,
+    pub shortfalls: Vec<ShortfallItem>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DashboardResponse {
+    pub service_health: ServiceHealth,
+    pub runway: Option<DashboardRunway>,
+    pub review_count: Option<usize>,
+    pub open_todos: Vec<TodoItem>,
+    pub moneytree_sync_pending: bool,
+    pub recent_documents: Vec<ShoeboxDocument>,
+    pub recent_events: Vec<EventWithActions>,
+    pub stale_accounts: Vec<crate::domain::StaleAccount>,
+}
+
+impl Orchestrator {
+    /// Creates an orchestrator with real wall-clock UTC time.
+    ///
+    /// # Errors
+    /// Returns an error if HTTP clients fail to initialize.
+    pub fn new(
+        store: Arc<Store>,
+        config: Config,
+        quotes: Arc<dyn MarketQuoteProvider>,
+    ) -> Result<Self, String> {
+        Self::with_clock(store, config, quotes, Arc::new(OffsetDateTime::now_utc))
+    }
+
+    /// Creates an orchestrator with an injectable clock (for deterministic testing).
+    ///
+    /// # Errors
+    /// Returns an error if HTTP clients fail to initialize.
+    pub fn with_clock(
+        store: Arc<Store>,
+        config: Config,
+        quotes: Arc<dyn MarketQuoteProvider>,
+        clock: Clock,
+    ) -> Result<Self, String> {
+        let clients = DownstreamClients::new(config)?;
+        Ok(Self {
+            store,
+            clients,
+            quotes,
+            clock,
+        })
+    }
+
+    #[must_use]
+    pub fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &Config {
+        self.clients.config()
+    }
+
+    fn now(&self) -> OffsetDateTime {
+        (self.clock)()
+    }
+
+    /// Unified intake for Moneytree CSV/XLSX, `MoneyForward` CSV, and PDF documents.
+    ///
+    /// # Errors
+    /// Returns `Error::Invalid` for unrecognized/empty files or `Error::Downstream` if the primary
+    /// ingest upload itself fails.
+    pub async fn ingest_file(
+        &self,
+        bytes: Vec<u8>,
+        filename: Option<&str>,
+        source: &str,
+    ) -> Result<FileIngestResponse, Error> {
+        let kind = detect_file_kind(&bytes, filename).map_err(Error::Invalid)?;
+        let digest = sha256_hex(&bytes);
+        let safe_filename = sanitize_filename(filename, kind);
+
+        match kind {
+            DetectedFileKind::MoneytreeCsv | DetectedFileKind::MoneytreeXlsx => {
+                self.ingest_moneytree(bytes, &safe_filename, source, &digest, kind)
+                    .await
+            }
+            DetectedFileKind::MoneyforwardCsv => {
+                self.ingest_moneyforward(bytes, &safe_filename, source, &digest)
+                    .await
+            }
+            DetectedFileKind::PdfDocument => {
+                self.ingest_pdf(bytes, &safe_filename, source, &digest)
+                    .await
+            }
+        }
+    }
+
+    async fn ingest_moneytree(
+        &self,
+        bytes: Vec<u8>,
+        filename: &str,
+        source: &str,
+        digest: &str,
+        kind: DetectedFileKind,
+    ) -> Result<FileIngestResponse, Error> {
+        let event_id = self.store.create_event(
+            "file_moneytree",
+            source,
+            Some(&format!("moneytree:{digest}")),
+            &format!("Moneytree 明細取り込み: {filename}"),
+            &json!({"filename": filename, "sha256": digest, "kind": kind.as_str()}),
+            "pending",
+        )?;
+
+        let import_action_id = self.store.upsert_action(
+            event_id,
+            &format!("import:moneytree:{digest}"),
+            TargetService::MoneyLedger.as_str(),
+            "import_moneytree",
+            &json!({"filename": filename}),
+        )?;
+
+        let report = match self
+            .clients
+            .money_ledger_import_moneytree(bytes, filename)
+            .await
+        {
+            Ok(rep) => {
+                let rep_val = serde_json::to_value(&rep).unwrap_or(Value::Null);
+                self.store
+                    .mark_action_succeeded(import_action_id, None, Some(&rep_val))?;
+                rep
+            }
+            Err(err) => {
+                self.store.mark_action_failed(import_action_id, &err)?;
+                self.store.update_event_status(event_id, "failed", None)?;
+                return Err(Error::Downstream(err));
+            }
+        };
+
+        // Clear stale balance flags after successful reconciliation.
+        let _ = self.store.clear_all_stale_accounts();
+
+        let (sync_todo_closed, runway_summary, any_failed) =
+            self.finish_moneytree_post_import(event_id).await?;
+
+        let status = if any_failed {
+            "partial_failure"
+        } else {
+            "succeeded"
+        };
+        let summary_text = format!(
+            "Moneytree 取り込み完了（新規 {} / 突合 {} / 要確認 {}）",
+            report.imported, report.reconciled_tentative, report.needs_review
+        );
+        self.store
+            .update_event_status(event_id, status, Some(&summary_text))?;
+
+        let event = self.store.get_event(event_id)?;
+        Ok(FileIngestResponse {
+            event_id,
+            detected_kind: kind,
+            status: status.to_owned(),
+            import_report: Some(report),
+            moneytree_sync_todo_closed: sync_todo_closed,
+            runway_summary,
+            document: None,
+            event,
+        })
+    }
+
+    async fn finish_moneytree_post_import(
+        &self,
+        event_id: i64,
+    ) -> Result<(bool, Option<RunwaySyncSummary>, bool), Error> {
+        let mut any_failed = false;
+        let mut sync_todo_closed = false;
+
+        if self.config().todo_list_url.is_some() {
+            let close_action_id = self.store.upsert_action(
+                event_id,
+                &format!("todo:close:{MONEYTREE_SYNC_EXTERNAL_KEY}"),
+                TargetService::TodoList.as_str(),
+                "todo_complete_by_key",
+                &json!({"external_key": MONEYTREE_SYNC_EXTERNAL_KEY}),
+            )?;
+            match self
+                .complete_open_todos_by_key(MONEYTREE_SYNC_EXTERNAL_KEY)
+                .await
+            {
+                Ok(closed_ids) => {
+                    sync_todo_closed = !closed_ids.is_empty();
+                    let remote = closed_ids.first().map(String::as_str);
+                    self.store.mark_action_succeeded(
+                        close_action_id,
+                        remote,
+                        Some(&json!({"closed_ids": closed_ids})),
+                    )?;
+                }
+                Err(err) => {
+                    any_failed = true;
+                    self.store.mark_action_failed(close_action_id, &err)?;
+                }
+            }
+        }
+
+        let runway_summary = match self.sync_runway_into_event(event_id).await {
+            Ok(summary) => {
+                if summary.failed_actions > 0 {
+                    any_failed = true;
+                }
+                Some(summary)
+            }
+            Err(err) => {
+                any_failed = true;
+                let aid = self.store.upsert_action(
+                    event_id,
+                    "runway:fetch",
+                    TargetService::MoneyLedger.as_str(),
+                    "runway_sync",
+                    &json!({}),
+                )?;
+                self.store.mark_action_failed(aid, &err)?;
+                None
+            }
+        };
+
+        Ok((sync_todo_closed, runway_summary, any_failed))
+    }
+
+    async fn ingest_moneyforward(
+        &self,
+        bytes: Vec<u8>,
+        filename: &str,
+        source: &str,
+        digest: &str,
+    ) -> Result<FileIngestResponse, Error> {
+        let event_id = self.store.create_event(
+            "file_moneyforward",
+            source,
+            Some(&format!("moneyforward:{digest}")),
+            &format!("MoneyForward 明細取り込み: {filename}"),
+            &json!({"filename": filename, "sha256": digest}),
+            "pending",
+        )?;
+        let action_id = self.store.upsert_action(
+            event_id,
+            &format!("import:moneyforward:{digest}"),
+            TargetService::MoneyLedger.as_str(),
+            "import_moneyforward",
+            &json!({"filename": filename}),
+        )?;
+
+        let report = match self
+            .clients
+            .money_ledger_import_moneyforward(bytes, filename)
+            .await
+        {
+            Ok(rep) => {
+                let rep_val = serde_json::to_value(&rep).unwrap_or(Value::Null);
+                self.store
+                    .mark_action_succeeded(action_id, None, Some(&rep_val))?;
+                rep
+            }
+            Err(err) => {
+                self.store.mark_action_failed(action_id, &err)?;
+                self.store.update_event_status(event_id, "failed", None)?;
+                return Err(Error::Downstream(err));
+            }
+        };
+
+        let summary_text = format!(
+            "MoneyForward 取り込み完了（新規 {} / 重複 {} / 要確認 {}）",
+            report.imported, report.deduplicated, report.needs_review
+        );
+        self.store
+            .update_event_status(event_id, "succeeded", Some(&summary_text))?;
+        let event = self.store.get_event(event_id)?;
+
+        Ok(FileIngestResponse {
+            event_id,
+            detected_kind: DetectedFileKind::MoneyforwardCsv,
+            status: "succeeded".to_owned(),
+            import_report: Some(report),
+            moneytree_sync_todo_closed: false,
+            runway_summary: None,
+            document: None,
+            event,
+        })
+    }
+
+    async fn ingest_pdf(
+        &self,
+        bytes: Vec<u8>,
+        filename: &str,
+        source: &str,
+        digest: &str,
+    ) -> Result<FileIngestResponse, Error> {
+        let ext_key = format!("home-butler:sha256:{digest}");
+        let event_id = self.store.create_event(
+            "file_pdf",
+            source,
+            Some(&ext_key),
+            &format!("PDF 書類取り込み: {filename}"),
+            &json!({"filename": filename, "sha256": digest}),
+            "pending",
+        )?;
+
+        let upload_action_id = self.store.upsert_action(
+            event_id,
+            &format!("shoebox:upload:{digest}"),
+            TargetService::Shoebox.as_str(),
+            "shoebox_upload",
+            &json!({"filename": filename, "external_key": ext_key}),
+        )?;
+
+        let doc = match self
+            .clients
+            .shoebox_upload_pdf(bytes, filename, source, &ext_key)
+            .await
+        {
+            Ok(doc) => {
+                let val = serde_json::to_value(&doc).unwrap_or(Value::Null);
+                self.store.mark_action_succeeded(
+                    upload_action_id,
+                    Some(&doc.id.to_string()),
+                    Some(&val),
+                )?;
+                doc
+            }
+            Err(err) => {
+                self.store.mark_action_failed(upload_action_id, &err)?;
+                self.store.update_event_status(event_id, "failed", None)?;
+                return Err(Error::Downstream(err));
+            }
+        };
+
+        let shoebox_base = self
+            .config()
+            .shoebox_url
+            .as_deref()
+            .unwrap_or("http://localhost:5001");
+        let planned = plan_shoebox_document_actions(&doc, shoebox_base);
+        let (_, failed) = self.execute_planned_actions(event_id, &planned).await?;
+
+        let status = if failed > 0 {
+            "partial_failure"
+        } else {
+            "succeeded"
+        };
+        let summary_text = format!(
+            "書類登録完了: {}（連携 {} 件中 {} 件失敗）",
+            doc.label(),
+            planned.len(),
+            failed
+        );
+        self.store
+            .update_event_status(event_id, status, Some(&summary_text))?;
+        let event = self.store.get_event(event_id)?;
+
+        Ok(FileIngestResponse {
+            event_id,
+            detected_kind: DetectedFileKind::PdfDocument,
+            status: status.to_owned(),
+            import_report: None,
+            moneytree_sync_todo_closed: false,
+            runway_summary: None,
+            document: Some(doc),
+            event,
+        })
+    }
+
+    /// Runs the periodic/manual reconciliation check: evaluates Moneytree sync reminder
+    /// conditions and synchronizes bank shortfall `ToDos`.
+    ///
+    /// # Errors
+    /// Returns an error if `money-ledger` runway cannot be fetched.
+    pub async fn run_reconcile_check(&self) -> Result<ReconcileCheckResponse, Error> {
+        let now = self.now();
+        let now_str = now
+            .format(&Rfc3339)
+            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned());
+
+        let event_id = self.store.create_event(
+            "reconcile_check",
+            HOME_BUTLER_SOURCE,
+            None,
+            "突合・資金繰りチェック",
+            &json!({"checked_at": now_str}),
+            "pending",
+        )?;
+
+        let runway = match self.clients.money_ledger_get_runway().await {
+            Ok(r) => r,
+            Err(err) => {
+                let aid = self.store.upsert_action(
+                    event_id,
+                    "money_ledger:get_runway",
+                    TargetService::MoneyLedger.as_str(),
+                    "get_runway",
+                    &json!({}),
+                )?;
+                self.store.mark_action_failed(aid, &err)?;
+                self.store.update_event_status(event_id, "failed", None)?;
+                return Err(Error::Downstream(err));
+            }
+        };
+
+        let (reminder_triggered, reminder_reason, mut any_failed) = self
+            .maybe_issue_sync_reminder(event_id, &runway, now)
+            .await?;
+
+        let runway_summary = self.apply_shortfall_sync(event_id, &runway).await?;
+        if runway_summary.failed_actions > 0 {
+            any_failed = true;
+        }
+
+        let status = if any_failed {
+            "partial_failure"
+        } else {
+            "succeeded"
+        };
+        let summary_text = format!(
+            "突合チェック完了（催促: {} / 口座不足: {} 件 / 自由資金: ¥{}）",
+            if reminder_triggered {
+                "発行"
+            } else {
+                "不要"
+            },
+            runway_summary.shortfall_count,
+            format_yen(runway_summary.free_cash_yen)
+        );
+        self.store
+            .update_event_status(event_id, status, Some(&summary_text))?;
+        let _ = self
+            .store
+            .set_sync_state("last_reconcile_check_at", &now_str);
+
+        let event = self.store.get_event(event_id)?;
+        Ok(ReconcileCheckResponse {
+            event_id,
+            status: status.to_owned(),
+            reminder_triggered,
+            reminder_reason,
+            runway_summary,
+            event,
+        })
+    }
+
+    async fn maybe_issue_sync_reminder(
+        &self,
+        event_id: i64,
+        runway: &RunwayReport,
+        now: OffsetDateTime,
+    ) -> Result<(bool, Option<String>, bool), Error> {
+        let bill_created_at: HashMap<i64, String> = self
+            .clients
+            .money_ledger_list_scheduled_bills()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|b| (b.id, b.created_at))
+            .collect();
+
+        let stale_accounts = self.store.list_stale_accounts()?;
+        let Some(plan) = evaluate_moneytree_sync_reminder(
+            runway,
+            &bill_created_at,
+            &stale_accounts,
+            now,
+            self.config().moneytree_sync_interval_days,
+            self.config().pre_debit_sync_days,
+        ) else {
+            return Ok((false, None, false));
+        };
+
+        let payload = json!({
+            "title": plan.title,
+            "body": plan.body,
+            "external_key": MONEYTREE_SYNC_EXTERNAL_KEY,
+            "source": HOME_BUTLER_SOURCE,
+            "done": false,
+        });
+        let aid = self.store.upsert_action(
+            event_id,
+            &format!("todo:upsert:{MONEYTREE_SYNC_EXTERNAL_KEY}"),
+            TargetService::TodoList.as_str(),
+            "todo_upsert",
+            &payload,
+        )?;
+        match self.clients.todo_list_upsert(&payload).await {
+            Ok(todo) => {
+                let val = serde_json::to_value(&todo).unwrap_or(Value::Null);
+                self.store
+                    .mark_action_succeeded(aid, Some(&todo.id), Some(&val))?;
+                Ok((true, Some(plan.reason), false))
+            }
+            Err(err) => {
+                self.store.mark_action_failed(aid, &err)?;
+                Ok((true, Some(plan.reason), true))
+            }
+        }
+    }
+
+    async fn sync_runway_into_event(&self, event_id: i64) -> Result<RunwaySyncSummary, String> {
+        let runway = self.clients.money_ledger_get_runway().await?;
+        self.apply_shortfall_sync(event_id, &runway)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn apply_shortfall_sync(
+        &self,
+        event_id: i64,
+        runway: &RunwayReport,
+    ) -> Result<RunwaySyncSummary, Error> {
+        let tracked_open = self.store.list_open_shortfall_keys()?;
+        let open_todos = if self.config().todo_list_url.is_some() {
+            self.clients
+                .todo_list_list(Some(false), None, Some(HOME_BUTLER_SOURCE))
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let plan = plan_shortfall_sync(runway, &tracked_open, &open_todos);
+        let mut upserted = 0usize;
+        let mut resolved = 0usize;
+        let mut failed = 0usize;
+
+        if self.config().todo_list_url.is_some() {
+            for item in &plan.upserts {
+                let aid = self.store.upsert_action(
+                    event_id,
+                    &format!("todo:upsert:{}", item.shortfall_key),
+                    TargetService::TodoList.as_str(),
+                    "todo_upsert",
+                    &item.todo_payload,
+                )?;
+                match self.clients.todo_list_upsert(&item.todo_payload).await {
+                    Ok(todo) => {
+                        let val = serde_json::to_value(&todo).unwrap_or(Value::Null);
+                        self.store
+                            .mark_action_succeeded(aid, Some(&todo.id), Some(&val))?;
+                        self.store.upsert_tracked_shortfall(
+                            &item.shortfall_key,
+                            Some(&todo.id),
+                            &item.account_name,
+                            item.amount_yen,
+                            &item.deadline_at,
+                        )?;
+                        upserted += 1;
+                    }
+                    Err(err) => {
+                        failed += 1;
+                        self.store.mark_action_failed(aid, &err)?;
+                    }
+                }
+            }
+
+            for key in &plan.resolve_keys {
+                let aid = self.store.upsert_action(
+                    event_id,
+                    &format!("todo:close:{key}"),
+                    TargetService::TodoList.as_str(),
+                    "todo_complete_by_key",
+                    &json!({"external_key": key}),
+                )?;
+                match self.complete_open_todos_by_key(key).await {
+                    Ok(closed_ids) => {
+                        let remote = closed_ids.first().map(String::as_str);
+                        self.store.mark_action_succeeded(
+                            aid,
+                            remote,
+                            Some(&json!({"closed_ids": closed_ids})),
+                        )?;
+                        self.store.mark_shortfall_resolved(key)?;
+                        resolved += 1;
+                    }
+                    Err(err) => {
+                        failed += 1;
+                        self.store.mark_action_failed(aid, &err)?;
+                    }
+                }
+            }
+        }
+
+        let shortfall_count = plan.upserts.len();
+        Ok(RunwaySyncSummary {
+            event_id: Some(event_id),
+            has_shortfall: shortfall_count > 0,
+            shortfall_count,
+            free_cash_yen: runway.free_cash_yen,
+            upserted_shortfalls: upserted,
+            resolved_shortfalls: resolved,
+            failed_actions: failed,
+        })
+    }
+
+    /// Polls `shoebox` for documents updated since the persisted cursor and routes them idempotently.
+    ///
+    /// # Errors
+    /// Returns an error if `shoebox` is unreachable.
+    pub async fn sync_shoebox(&self) -> Result<ShoeboxSyncResponse, Error> {
+        let Some(shoebox_base) = self.config().shoebox_url.as_deref() else {
+            return Ok(ShoeboxSyncResponse {
+                event_id: None,
+                processed_documents: 0,
+                actions_succeeded: 0,
+                actions_failed: 0,
+                cursor: self.store.get_sync_state("shoebox_cursor")?,
+            });
+        };
+
+        let cursor = self.store.get_sync_state("shoebox_cursor")?;
+        let docs = self
+            .clients
+            .shoebox_list_documents(cursor.as_deref(), Some(100))
+            .await
+            .map_err(Error::Downstream)?;
+
+        if docs.is_empty() {
+            return Ok(ShoeboxSyncResponse {
+                event_id: None,
+                processed_documents: 0,
+                actions_succeeded: 0,
+                actions_failed: 0,
+                cursor,
+            });
+        }
+
+        let event_id = self.store.create_event(
+            "shoebox_poll",
+            "shoebox",
+            None,
+            &format!("書面ポーリング（{} 件）", docs.len()),
+            &json!({"cursor_before": cursor, "document_count": docs.len()}),
+            "pending",
+        )?;
+
+        let mut total_succeeded = 0usize;
+        let mut total_failed = 0usize;
+        let mut new_cursor = cursor.clone();
+        let mut cursor_blocked = false;
+
+        for doc in &docs {
+            let planned = plan_shoebox_document_actions(doc, shoebox_base);
+            let (ok, fail) = self.execute_planned_actions(event_id, &planned).await?;
+            total_succeeded += ok;
+            total_failed += fail;
+            if fail > 0 {
+                cursor_blocked = true;
+            } else if !cursor_blocked {
+                let ts = doc.cursor_timestamp();
+                if !ts.is_empty() {
+                    new_cursor = Some(ts.to_owned());
+                }
+            }
+        }
+
+        if let Some(ref c) = new_cursor {
+            self.store.set_sync_state("shoebox_cursor", c)?;
+        }
+
+        let status = if total_failed > 0 {
+            "partial_failure"
+        } else {
+            "succeeded"
+        };
+        let summary_text = format!(
+            "書面同期完了（対象 {} 件 / 成功 {} / 失敗 {}）",
+            docs.len(),
+            total_succeeded,
+            total_failed
+        );
+        self.store
+            .update_event_status(event_id, status, Some(&summary_text))?;
+
+        Ok(ShoeboxSyncResponse {
+            event_id: Some(event_id),
+            processed_documents: docs.len(),
+            actions_succeeded: total_succeeded,
+            actions_failed: total_failed,
+            cursor: new_cursor,
+        })
+    }
+
+    /// Fetches public market prices for holdings in `money-ledger` and pushes updates.
+    ///
+    /// # Errors
+    /// Returns an error if holdings cannot be fetched from `money-ledger`.
+    pub async fn sync_market_prices(&self) -> Result<MarketSyncResponse, Error> {
+        let holdings = self
+            .clients
+            .money_ledger_list_holdings()
+            .await
+            .map_err(Error::Downstream)?;
+
+        let event_id = self.store.create_event(
+            "market_prices",
+            HOME_BUTLER_SOURCE,
+            None,
+            &format!("証券時価更新（{} 銘柄）", holdings.len()),
+            &json!({"holdings_count": holdings.len()}),
+            "pending",
+        )?;
+
+        let mut seen = HashSet::new();
+        let mut updated = 0usize;
+        let mut failed = 0usize;
+
+        for h in &holdings {
+            if !seen.insert(h.symbol.clone()) {
+                continue;
+            }
+            let quote = match self
+                .quotes
+                .fetch_quote(&h.symbol, &h.asset_kind, &h.currency)
+                .await
+            {
+                Ok(q) => q,
+                Err(err) => {
+                    failed += 1;
+                    let aid = self.store.upsert_action(
+                        event_id,
+                        &format!("market:fetch:{}", h.symbol),
+                        TargetService::MarketData.as_str(),
+                        "fetch_market_quote",
+                        &json!({"symbol": h.symbol, "asset_kind": h.asset_kind, "currency": h.currency}),
+                    )?;
+                    self.store.mark_action_failed(aid, &err)?;
+                    continue;
+                }
+            };
+
+            let payload = json!({
+                "symbol": quote.symbol,
+                "price": quote.price,
+                "currency": quote.currency,
+                "fx_rate_jpy": quote.fx_rate_jpy,
+                "as_of": quote.as_of,
+            });
+            let aid = self.store.upsert_action(
+                event_id,
+                &format!("market:upsert:{}", h.symbol),
+                TargetService::MoneyLedger.as_str(),
+                "market_price_upsert",
+                &payload,
+            )?;
+            match self
+                .clients
+                .money_ledger_upsert_market_price(&payload)
+                .await
+            {
+                Ok(resp) => {
+                    self.store
+                        .mark_action_succeeded(aid, Some(&h.symbol), Some(&resp))?;
+                    updated += 1;
+                }
+                Err(err) => {
+                    failed += 1;
+                    self.store.mark_action_failed(aid, &err)?;
+                }
+            }
+        }
+
+        let status = if failed == 0 {
+            "succeeded"
+        } else if updated > 0 {
+            "partial_failure"
+        } else {
+            "failed"
+        };
+        let summary_text = format!("証券時価更新完了（成功 {updated} / 失敗 {failed}）");
+        self.store
+            .update_event_status(event_id, status, Some(&summary_text))?;
+        let now_str = self
+            .now()
+            .format(&Rfc3339)
+            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned());
+        let _ = self.store.set_sync_state("last_market_sync_at", &now_str);
+
+        let event = self.store.get_event(event_id)?;
+        Ok(MarketSyncResponse {
+            event_id,
+            status: status.to_owned(),
+            holdings_checked: seen.len(),
+            updated,
+            failed,
+            event,
+        })
+    }
+
+    /// Records an optional Android notification and flags `stale_balance` when applicable.
+    ///
+    /// # Errors
+    /// Returns `Error::Invalid` if title is blank.
+    pub fn ingest_notification(
+        &self,
+        input: &NotificationInput,
+    ) -> Result<NotificationIngestResponse, Error> {
+        if input.title.trim().is_empty() {
+            return Err(Error::Invalid(
+                "notification title must not be empty".to_owned(),
+            ));
+        }
+        let stale = is_amount_unknown_bank_notification(input);
+        let account_key = if stale {
+            let key = input
+                .account_hint
+                .as_deref()
+                .or(input.app_name.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("*")
+                .to_owned();
+            self.store.flag_stale_account(&key, &input.title)?;
+            Some(key)
+        } else {
+            None
+        };
+
+        let payload = serde_json::to_value(input).unwrap_or(Value::Null);
+        let summary = if stale {
+            format!("通知受信（残高要確認フラグ付与）: {}", input.title)
+        } else {
+            format!("通知受信: {}", input.title)
+        };
+        let event_id = self.store.create_event(
+            "notification",
+            input
+                .app_name
+                .as_deref()
+                .or(input.package_name.as_deref())
+                .unwrap_or("android"),
+            None,
+            &summary,
+            &payload,
+            "succeeded",
+        )?;
+
+        Ok(NotificationIngestResponse {
+            event_id,
+            stale_balance_flagged: stale,
+            account_key,
+        })
+    }
+
+    /// Retries ONLY incomplete (`status != 'succeeded'`) actions for a previously recorded event.
+    ///
+    /// # Errors
+    /// Returns `Error::NotFound` if the event does not exist.
+    pub async fn retry_event(&self, event_id: i64) -> Result<EventWithActions, Error> {
+        let existing = self.store.get_event(event_id)?;
+        let mut any_failed = false;
+
+        for action in &existing.actions {
+            if action.status == "succeeded" {
+                continue;
+            }
+            if let Err(err) = self.execute_stored_action(action).await {
+                any_failed = true;
+                self.store.mark_action_failed(action.id, &err)?;
+            }
+        }
+
+        let refreshed = self.store.get_event(event_id)?;
+        let all_ok = refreshed.actions.iter().all(|a| a.status == "succeeded");
+        let new_status = if !any_failed && all_ok {
+            "succeeded"
+        } else if refreshed.actions.iter().any(|a| a.status == "succeeded") {
+            "partial_failure"
+        } else {
+            "failed"
+        };
+        self.store.update_event_status(event_id, new_status, None)?;
+        self.store.get_event(event_id)
+    }
+
+    /// Aggregates live state across `money-ledger`, `todo-list`, `shoebox`, and local `SQLite` audit log.
+    ///
+    /// # Errors
+    /// Returns a DB error if local `SQLite` queries fail.
+    pub async fn get_dashboard(&self) -> Result<DashboardResponse, Error> {
+        let (ml_health, runway, review_count) = if self.config().money_ledger_url.is_some() {
+            match self.clients.money_ledger_get_runway().await {
+                Ok(rep) => {
+                    let reviews = self
+                        .clients
+                        .money_ledger_list_reviews()
+                        .await
+                        .ok()
+                        .map(|v| v.len());
+                    let shortfalls: Vec<ShortfallItem> =
+                        rep.bank_runways
+                            .iter()
+                            .flat_map(|b| {
+                                b.events.iter().filter(|e| e.shortfall_yen > 0).map(|e| {
+                                    ShortfallItem {
+                                        account_id: b.account_id,
+                                        account_name: b.account_name.clone(),
+                                        bill_id: e.bill_id,
+                                        title: e.title.clone(),
+                                        amount_yen: e.amount_yen,
+                                        shortfall_yen: e.shortfall_yen,
+                                        funding_deadline_at: e.funding_deadline_at.clone(),
+                                        retry_deadline_at: e.retry_deadline_at.clone(),
+                                        shortfall_key: e.shortfall_key.clone(),
+                                        evidence_url: e.evidence_url.clone(),
+                                    }
+                                })
+                            })
+                            .collect();
+                    let has_shortfall = !shortfalls.is_empty();
+                    let dash_runway = DashboardRunway {
+                        total_bank_cash_yen: rep.total_bank_cash_yen,
+                        scheduled_bills_yen: rep.scheduled_bills_yen,
+                        unbilled_card_spend_yen: rep.unbilled_card_spend_yen,
+                        free_cash_yen: rep.free_cash_yen,
+                        last_reconciled_at: rep.last_reconciled_at,
+                        has_shortfall,
+                        shortfalls,
+                    };
+                    ("ok".to_owned(), Some(dash_runway), reviews)
+                }
+                Err(_) => ("error".to_owned(), None, None),
+            }
+        } else {
+            ("unconfigured".to_owned(), None, None)
+        };
+
+        let (todo_health, open_todos) = if self.config().todo_list_url.is_some() {
+            match self.clients.todo_list_list(Some(false), None, None).await {
+                Ok(items) => ("ok".to_owned(), items),
+                Err(_) => ("error".to_owned(), Vec::new()),
+            }
+        } else {
+            ("unconfigured".to_owned(), Vec::new())
+        };
+
+        let (shoebox_health, recent_documents) = if self.config().shoebox_url.is_some() {
+            match self.clients.shoebox_list_documents(None, Some(10)).await {
+                Ok(items) => ("ok".to_owned(), items),
+                Err(_) => ("error".to_owned(), Vec::new()),
+            }
+        } else {
+            ("unconfigured".to_owned(), Vec::new())
+        };
+
+        let moneytree_sync_pending = open_todos
+            .iter()
+            .any(|t| t.external_key.as_deref() == Some(MONEYTREE_SYNC_EXTERNAL_KEY));
+        let recent_events = self.store.list_events(20, None)?;
+        let stale_accounts = self.store.list_stale_accounts()?;
+
+        Ok(DashboardResponse {
+            service_health: ServiceHealth {
+                money_ledger: ml_health,
+                todo_list: todo_health,
+                shoebox: shoebox_health,
+            },
+            runway,
+            review_count,
+            open_todos,
+            moneytree_sync_pending,
+            recent_documents,
+            recent_events,
+            stale_accounts,
+        })
+    }
+
+    async fn execute_planned_actions(
+        &self,
+        event_id: i64,
+        planned: &[PlannedAction],
+    ) -> Result<(usize, usize), Error> {
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
+        for plan in planned {
+            let aid = self.store.upsert_action(
+                event_id,
+                &plan.action_key,
+                plan.target_service.as_str(),
+                &plan.action_type,
+                &plan.request_json,
+            )?;
+            let action = EventAction {
+                id: aid,
+                event_id,
+                action_key: plan.action_key.clone(),
+                target_service: plan.target_service.as_str().to_owned(),
+                action_type: plan.action_type.clone(),
+                request_json: plan.request_json.clone(),
+                status: "pending".to_owned(),
+                remote_id: None,
+                response_json: None,
+                error_message: None,
+                attempts: 0,
+                created_at: String::new(),
+                updated_at: String::new(),
+            };
+            match self.execute_stored_action(&action).await {
+                Ok(()) => succeeded += 1,
+                Err(err) => {
+                    failed += 1;
+                    self.store.mark_action_failed(aid, &err)?;
+                }
+            }
+        }
+        Ok((succeeded, failed))
+    }
+
+    async fn execute_stored_action(&self, action: &EventAction) -> Result<(), String> {
+        match action.action_type.as_str() {
+            "todo_upsert" => {
+                let todo = self.clients.todo_list_upsert(&action.request_json).await?;
+                let val = serde_json::to_value(&todo).unwrap_or(Value::Null);
+                self.store
+                    .mark_action_succeeded(action.id, Some(&todo.id), Some(&val))
+                    .map_err(|e| e.to_string())
+            }
+            "todo_complete_by_key" => {
+                let key = action
+                    .request_json
+                    .get("external_key")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing external_key in stored action".to_owned())?;
+                let closed = self.complete_open_todos_by_key(key).await?;
+                let remote = closed.first().map(String::as_str);
+                self.store
+                    .mark_action_succeeded(action.id, remote, Some(&json!({"closed_ids": closed})))
+                    .map_err(|e| e.to_string())?;
+                if key.starts_with("shortfall:") || key.starts_with("money-ledger:shortfall:") {
+                    let _ = self.store.mark_shortfall_resolved(key);
+                }
+                Ok(())
+            }
+            "bill_upsert" => {
+                let resp = self
+                    .clients
+                    .money_ledger_upsert_bill(&action.request_json)
+                    .await?;
+                let remote = resp
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .map(|n| n.to_string());
+                self.store
+                    .mark_action_succeeded(action.id, remote.as_deref(), Some(&resp))
+                    .map_err(|e| e.to_string())
+            }
+            "market_price_upsert" => {
+                let resp = self
+                    .clients
+                    .money_ledger_upsert_market_price(&action.request_json)
+                    .await?;
+                let remote = action.request_json.get("symbol").and_then(Value::as_str);
+                self.store
+                    .mark_action_succeeded(action.id, remote, Some(&resp))
+                    .map_err(|e| e.to_string())
+            }
+            "runway_sync" => {
+                let summary = self.sync_runway_into_event(action.event_id).await?;
+                let val = serde_json::to_value(&summary).unwrap_or(Value::Null);
+                self.store
+                    .mark_action_succeeded(action.id, None, Some(&val))
+                    .map_err(|e| e.to_string())
+            }
+            other => Err(format!(
+                "action type '{other}' cannot be automatically retried"
+            )),
+        }
+    }
+
+    async fn complete_open_todos_by_key(&self, external_key: &str) -> Result<Vec<String>, String> {
+        let open = self
+            .clients
+            .todo_list_list(Some(false), Some(external_key), None)
+            .await?;
+        let mut closed = Vec::new();
+        for todo in open {
+            self.clients.todo_list_complete(&todo.id).await?;
+            closed.push(todo.id);
+        }
+        Ok(closed)
+    }
+}
+
+fn sanitize_filename(raw: Option<&str>, kind: DetectedFileKind) -> String {
+    let fallback = match kind {
+        DetectedFileKind::MoneytreeCsv => "moneytree.csv",
+        DetectedFileKind::MoneytreeXlsx => "moneytree.xlsx",
+        DetectedFileKind::MoneyforwardCsv => "moneyforward.csv",
+        DetectedFileKind::PdfDocument => "document.pdf",
+    };
+    let Some(name) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return fallback.to_owned();
+    };
+    let base = std::path::Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback);
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control() && *c != '/' && *c != '\\')
+        .take(160)
+        .collect();
+    if cleaned.is_empty() {
+        fallback.to_owned()
+    } else {
+        cleaned
+    }
+}
+
+/// Helper to summarize shortfall events for testing or logging.
+#[must_use]
+pub fn count_shortfall_events(events: &[RunwayEvent]) -> usize {
+    events.iter().filter(|e| e.shortfall_yen > 0).count()
+}

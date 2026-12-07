@@ -1,0 +1,486 @@
+// Sumi design system tokens — implements ../DESIGN.md.
+// :root is Sumi (dark default); Kinari (light) applies via data-theme="light" or OS preference.
+
+=kinari-tokens
+  color-scheme: light
+  --c-surface: #faf6ef
+  --c-surface-raised: #fffdf8
+  --c-on-surface: #3a2f28
+  --c-muted: #6f6257
+  --c-border: #e3d9c9
+  --c-scrim: rgba(58, 47, 40, 0.4)
+  --c-accent: #9a6a00
+  --c-accent-subtle: rgba(154, 106, 0, 0.1)
+  --c-link: #14506e
+  --c-danger: #9c2b1d
+  --c-danger-subtle: #f9e9e4
+  --c-wash-base: #f6efe0
+  --c-wash-raised: #faf4ea
+  --c-hover-1: rgba(154, 106, 0, 0.1)
+  --c-hover-2: rgba(154, 106, 0, 0.16)
+
+:root
+  color-scheme: dark
+  --sp-1: 4px
+  --sp-2: 8px
+  --sp-3: 12px
+  --sp-4: 16px
+  --sp-5: 24px
+  --fs-xs: 12px
+  --fs-sm: 14px
+  --fs-md: 15px
+  --fs-lg: 16px
+  --fs-xl: 17px
+  --radius-sm: 6px
+  --radius-md: 8px
+  --radius-lg: 12px
+  --radius-full: 9999px
+  --header-h: 48px
+  --subheader-h: 40px
+  --c-surface: #191919
+  --c-surface-raised: #232323
+  --c-on-surface: #e6e6e6
+  --c-muted: #9a9a9a
+  --c-border: #333333
+  --c-scrim: rgba(0, 0, 0, 0.6)
+  --c-accent: #e0a800
+  --c-accent-subtle: rgba(224, 168, 0, 0.15)
+  --c-link: #7fdbff
+  --c-danger: #ff6b6b
+  --c-danger-subtle: #3a1a1a
+  --c-wash-base: #232323
+  --c-wash-raised: var(--c-surface)
+  --c-hover-1: #333333
+  --c-hover-2: #3d3d3d
+
+:root[data-theme="light"]
+  +kinari-tokens
+
+@media (prefers-color-scheme: light)
+  :root:not([data-theme="dark"])
+    +kinari-tokens
+
+*, *::before, *::after
+  box-sizing: border-box
+
+html, body
+  margin: 0
+  padding: 0
+  background: var(--c-surface)
+  color: var(--c-on-surface)
+  font-family: system-ui, -apple-system, sans-serif
+  font-size: var(--fs-lg)
+  line-height: 1.6
+  overflow-x: clip
+
+a
+  color: var(--c-link)
+  text-decoration: underline
+  text-underline-offset: 2px
+
+:focus-visible
+  outline: 2px solid var(--c-accent)
+  outline-offset: 2px
+
+:focus:not(:focus-visible)
+  outline: none
+
+.app-header
+  position: sticky
+  top: 0
+  z-index: 20
+  display: flex
+  align-items: center
+  justify-content: space-between
+  gap: var(--sp-2)
+  height: var(--header-h)
+  padding: 0 var(--sp-3)
+  background: var(--c-wash-base)
+  border-bottom: 1px solid var(--c-border)
+
+.app-title
+  margin: 0
+  font-size: var(--fs-xl)
+  font-weight: 600
+  line-height: 1.3
+  white-space: nowrap
+
+.header-actions
+  display: flex
+  align-items: center
+  gap: var(--sp-1)
+
+.sub-header
+  background: var(--c-wash-raised)
+  border-bottom: 1px solid var(--c-border)
+  padding: 0 var(--sp-3)
+
+.tabs
+  display: flex
+  align-items: stretch
+  gap: var(--sp-1)
+  max-width: 1120px
+  margin: 0 auto
+  overflow-x: auto
+
+.tab
+  display: inline-flex
+  align-items: center
+  gap: var(--sp-2)
+  min-height: var(--subheader-h)
+  padding: var(--sp-2) var(--sp-3)
+  border: none
+  border-bottom: 2px solid transparent
+  background: transparent
+  color: var(--c-muted)
+  font-size: var(--fs-md)
+  font-weight: 500
+  line-height: 1.2
+  white-space: nowrap
+  cursor: pointer
+
+  &:hover:not(:disabled)
+    background: var(--c-hover-1)
+    color: var(--c-on-surface)
+
+  &[aria-selected="true"]
+    border-bottom-color: var(--c-accent)
+    color: var(--c-on-surface)
+
+.content
+  max-width: 1120px
+  margin: 0 auto
+  padding: var(--sp-4) var(--sp-3) var(--sp-5)
+  display: flex
+  flex-direction: column
+  gap: var(--sp-5)
+
+.tabular-nums
+  font-variant-numeric: tabular-nums
+
+.btn
+  display: inline-flex
+  align-items: center
+  justify-content: center
+  gap: var(--sp-1)
+  min-height: 36px
+  padding: var(--sp-2) var(--sp-3)
+  border: 1px solid var(--c-border)
+  border-radius: var(--radius-sm)
+  background: var(--c-surface-raised)
+  color: var(--c-on-surface)
+  font-size: var(--fs-md)
+  font-weight: 500
+  line-height: 1.2
+  cursor: pointer
+  white-space: nowrap
+
+  &:hover:not(:disabled)
+    background: var(--c-hover-1)
+
+  &:disabled
+    opacity: 0.55
+    cursor: not-allowed
+
+.btn-primary
+  background: var(--c-accent)
+  border-color: var(--c-accent)
+  color: #191919
+
+  :root[data-theme="light"] &
+    color: #fffdf8
+
+  @media (prefers-color-scheme: light)
+    :root:not([data-theme="dark"]) &
+      color: #fffdf8
+
+  &:hover:not(:disabled)
+    filter: brightness(1.06)
+    background: var(--c-accent)
+
+.btn-quiet
+  border-color: transparent
+  background: transparent
+  color: var(--c-muted)
+
+  &:hover:not(:disabled)
+    background: var(--c-hover-1)
+    color: var(--c-on-surface)
+
+.icon-btn
+  display: inline-flex
+  align-items: center
+  justify-content: center
+  width: 36px
+  height: 36px
+  padding: 0
+  border: 1px solid transparent
+  border-radius: var(--radius-sm)
+  background: transparent
+  color: var(--c-on-surface)
+  cursor: pointer
+
+  &:hover:not(:disabled)
+    background: var(--c-hover-1)
+
+.card
+  background: var(--c-surface-raised)
+  border: 1px solid var(--c-border)
+  border-radius: var(--radius-md)
+  padding: var(--sp-3)
+
+.kpi-grid
+  display: grid
+  grid-template-columns: repeat(4, minmax(0, 1fr))
+  gap: var(--sp-3)
+
+@media (max-width: 900px)
+  .kpi-grid
+    grid-template-columns: repeat(2, minmax(0, 1fr))
+
+@media (max-width: 480px)
+  .kpi-grid
+    grid-template-columns: 1fr
+
+.kpi-label
+  font-size: var(--fs-xs)
+  color: var(--c-muted)
+  margin: 0 0 var(--sp-1)
+
+.kpi-value
+  font-size: var(--fs-xl)
+  font-weight: 600
+  margin: 0
+  line-height: 1.3
+  overflow-wrap: anywhere
+
+.kpi-sub
+  font-size: var(--fs-xs)
+  color: var(--c-muted)
+  margin: var(--sp-1) 0 0
+
+.badge
+  display: inline-flex
+  align-items: center
+  padding: 2px var(--sp-2)
+  border-radius: var(--radius-full)
+  font-size: var(--fs-xs)
+  font-weight: 500
+  line-height: 1.3
+  border: 1px solid var(--c-border)
+  background: var(--c-surface)
+  color: var(--c-on-surface)
+  white-space: nowrap
+
+.badge-danger
+  background: var(--c-danger-subtle)
+  border-color: var(--c-danger)
+  color: var(--c-danger)
+
+.badge-accent
+  background: var(--c-accent-subtle)
+  border-color: var(--c-accent)
+  color: var(--c-on-surface)
+
+.section-header
+  display: flex
+  flex-wrap: wrap
+  align-items: center
+  justify-content: space-between
+  gap: var(--sp-2)
+  margin-bottom: var(--sp-3)
+
+.section-title
+  margin: 0
+  font-size: var(--fs-lg)
+  font-weight: 600
+  line-height: 1.3
+
+.muted
+  color: var(--c-muted)
+  font-size: var(--fs-sm)
+
+.alert-banner
+  padding: var(--sp-3)
+  border-radius: var(--radius-md)
+  border: 1px solid var(--c-danger)
+  background: var(--c-danger-subtle)
+  color: var(--c-danger)
+  font-size: var(--fs-sm)
+  display: flex
+  flex-wrap: wrap
+  align-items: center
+  justify-content: space-between
+  gap: var(--sp-2)
+
+.status-banner
+  padding: var(--sp-3)
+  border-radius: var(--radius-md)
+  border: 1px solid var(--c-accent)
+  background: var(--c-accent-subtle)
+  color: var(--c-on-surface)
+  font-size: var(--fs-sm)
+
+.drop-zone
+  border: 1.5px dashed var(--c-border)
+  border-radius: var(--radius-md)
+  padding: var(--sp-4)
+  background: var(--c-surface)
+  display: flex
+  flex-direction: column
+  gap: var(--sp-3)
+
+  &.dragging
+    border-color: var(--c-accent)
+    background: var(--c-accent-subtle)
+
+.drop-controls
+  display: flex
+  flex-wrap: wrap
+  align-items: center
+  gap: var(--sp-3)
+
+.file-input
+  max-width: 100%
+  font-size: var(--fs-sm)
+  color: var(--c-on-surface)
+
+.toolbar
+  display: flex
+  flex-wrap: wrap
+  align-items: center
+  gap: var(--sp-2)
+
+.panel-grid
+  display: grid
+  grid-template-columns: repeat(3, minmax(0, 1fr))
+  gap: var(--sp-3)
+
+@media (max-width: 960px)
+  .panel-grid
+    grid-template-columns: 1fr
+
+.item-list
+  list-style: none
+  margin: 0
+  padding: 0
+  display: flex
+  flex-direction: column
+  gap: var(--sp-2)
+
+.item-row
+  padding: var(--sp-2) 0
+  border-bottom: 1px solid var(--c-border)
+  display: flex
+  flex-direction: column
+  gap: var(--sp-1)
+
+  &:last-child
+    border-bottom: none
+    padding-bottom: 0
+
+.item-row-head
+  display: flex
+  flex-wrap: wrap
+  align-items: baseline
+  justify-content: space-between
+  gap: var(--sp-2)
+
+.item-title
+  font-size: var(--fs-sm)
+  font-weight: 500
+  overflow-wrap: anywhere
+
+.item-meta
+  font-size: var(--fs-xs)
+  color: var(--c-muted)
+  display: flex
+  flex-wrap: wrap
+  gap: var(--sp-2)
+
+.event-card
+  border: 1px solid var(--c-border)
+  border-radius: var(--radius-md)
+  background: var(--c-surface-raised)
+  padding: var(--sp-3)
+  display: flex
+  flex-direction: column
+  gap: var(--sp-2)
+
+  &.focused
+    border-color: var(--c-accent)
+    box-shadow: 0 0 0 1px var(--c-accent)
+
+.event-details
+  font-size: var(--fs-sm)
+
+  summary
+    cursor: pointer
+    color: var(--c-muted)
+    font-size: var(--fs-xs)
+
+.action-list
+  list-style: none
+  margin: var(--sp-2) 0 0
+  padding: 0
+  display: flex
+  flex-direction: column
+  gap: var(--sp-1)
+
+.action-row
+  padding: var(--sp-2)
+  border-radius: var(--radius-sm)
+  background: var(--c-surface)
+  border: 1px solid var(--c-border)
+  font-size: var(--fs-xs)
+  display: flex
+  flex-direction: column
+  gap: var(--sp-1)
+
+.select-input
+  min-height: 36px
+  padding: var(--sp-1) var(--sp-2)
+  border: 1px solid var(--c-border)
+  border-radius: var(--radius-sm)
+  background: var(--c-surface)
+  color: var(--c-on-surface)
+  font-size: var(--fs-sm)
+
+.help-dialog
+  border: 1px solid var(--c-border)
+  border-radius: var(--radius-lg)
+  background: var(--c-surface-raised)
+  color: var(--c-on-surface)
+  padding: var(--sp-4)
+  max-width: min(440px, calc(100vw - 32px))
+
+  &::backdrop
+    background: var(--c-scrim)
+
+.shortcut-list
+  margin: var(--sp-3) 0
+  padding: 0
+  list-style: none
+  display: flex
+  flex-direction: column
+  gap: var(--sp-2)
+  font-size: var(--fs-sm)
+
+  li
+    display: flex
+    justify-content: space-between
+    gap: var(--sp-3)
+
+kbd
+  display: inline-block
+  padding: 1px 6px
+  border: 1px solid var(--c-border)
+  border-radius: var(--radius-sm)
+  background: var(--c-surface)
+  font-family: ui-monospace, monospace
+  font-size: var(--fs-xs)
+
+@media (prefers-reduced-motion: reduce)
+  *
+    animation-duration: 0.01ms !important
+    transition-duration: 0.01ms !important

@@ -1,0 +1,688 @@
+//! `SQLite` persistence for audit events, downstream action tracking, cursors,
+//! shortfall tracking, and stale-balance flags.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
+};
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+use crate::{domain::StaleAccount, error::Error};
+
+const SCHEMA_VERSION: i32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IngestEvent {
+    pub id: i64,
+    pub event_type: String,
+    pub source: String,
+    pub dedup_key: Option<String>,
+    pub summary: String,
+    pub payload_json: Value,
+    pub status: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventAction {
+    pub id: i64,
+    pub event_id: i64,
+    pub action_key: String,
+    pub target_service: String,
+    pub action_type: String,
+    pub request_json: Value,
+    pub status: String,
+    pub remote_id: Option<String>,
+    pub response_json: Option<Value>,
+    pub error_message: Option<String>,
+    pub attempts: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventWithActions {
+    #[serde(flatten)]
+    pub event: IngestEvent,
+    pub actions: Vec<EventAction>,
+}
+
+pub struct Store {
+    conn: Mutex<Connection>,
+    path: PathBuf,
+}
+
+fn now_iso() -> String {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
+}
+
+impl Store {
+    /// Opens or creates the `SQLite` database with WAL mode, `0600` permissions, and migrations.
+    ///
+    /// # Errors
+    /// Returns an error if the directory/file cannot be opened or migration fails.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
+        let path = path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|e| Error::Db(format!("failed to create db dir: {e}")))?;
+        }
+        let conn = Connection::open(&path)?;
+        configure_connection(&conn)?;
+        migrate(&conn)?;
+        enforce_permissions(&path)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            path,
+        })
+    }
+
+    /// Opens an in-memory database for fast unit tests.
+    ///
+    /// # Errors
+    /// Returns an error if schema initialization fails.
+    pub fn open_in_memory() -> Result<Self, Error> {
+        let conn = Connection::open_in_memory()?;
+        configure_connection(&conn)?;
+        migrate(&conn)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            path: PathBuf::from(":memory:"),
+        })
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Creates a new audit event record.
+    ///
+    /// # Errors
+    /// Returns a DB error on failure.
+    pub fn create_event(
+        &self,
+        event_type: &str,
+        source: &str,
+        dedup_key: Option<&str>,
+        summary: &str,
+        payload: &Value,
+        status: &str,
+    ) -> Result<i64, Error> {
+        let now = now_iso();
+        let payload_str = serde_json::to_string(payload)
+            .map_err(|e| Error::Internal(format!("serialize event payload: {e}")))?;
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO ingest_events
+             (event_type, source, dedup_key, summary, payload_json, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                event_type,
+                source,
+                dedup_key,
+                summary,
+                payload_str,
+                status,
+                now,
+                now
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Updates an event's status and summary.
+    ///
+    /// # Errors
+    /// Returns a DB error on failure.
+    pub fn update_event_status(
+        &self,
+        event_id: i64,
+        status: &str,
+        summary: Option<&str>,
+    ) -> Result<(), Error> {
+        let now = now_iso();
+        let conn = self.lock();
+        if let Some(text) = summary {
+            conn.execute(
+                "UPDATE ingest_events SET status = ?1, summary = ?2, updated_at = ?3 WHERE id = ?4",
+                params![status, text, now, event_id],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE ingest_events SET status = ?1, updated_at = ?2 WHERE id = ?3",
+                params![status, now, event_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Records a downstream action (pending, succeeded, or failed) for an event.
+    ///
+    /// # Errors
+    /// Returns a DB error on failure.
+    pub fn upsert_action(
+        &self,
+        event_id: i64,
+        action_key: &str,
+        target_service: &str,
+        action_type: &str,
+        request_json: &Value,
+    ) -> Result<i64, Error> {
+        let now = now_iso();
+        let req_str = serde_json::to_string(request_json)
+            .map_err(|e| Error::Internal(format!("serialize action request: {e}")))?;
+        let conn = self.lock();
+        if let Some(existing_id) = conn
+            .query_row(
+                "SELECT id FROM event_actions WHERE event_id = ?1 AND action_key = ?2",
+                params![event_id, action_key],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            return Ok(existing_id);
+        }
+        conn.execute(
+            "INSERT INTO event_actions
+             (event_id, action_key, target_service, action_type, request_json, status, attempts, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', 0, ?6, ?7)",
+            params![event_id, action_key, target_service, action_type, req_str, now, now],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Marks an action as succeeded and records its remote ID and response JSON.
+    ///
+    /// # Errors
+    /// Returns a DB error on failure.
+    pub fn mark_action_succeeded(
+        &self,
+        action_id: i64,
+        remote_id: Option<&str>,
+        response_json: Option<&Value>,
+    ) -> Result<(), Error> {
+        let now = now_iso();
+        let resp_str = response_json
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| Error::Internal(format!("serialize action response: {e}")))?;
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE event_actions
+             SET status = 'succeeded', remote_id = ?1, response_json = ?2, error_message = NULL,
+                 attempts = attempts + 1, updated_at = ?3
+             WHERE id = ?4",
+            params![remote_id, resp_str, now, action_id],
+        )?;
+        Ok(())
+    }
+
+    /// Marks an action as failed with an error message.
+    ///
+    /// # Errors
+    /// Returns a DB error on failure.
+    pub fn mark_action_failed(&self, action_id: i64, error_message: &str) -> Result<(), Error> {
+        let now = now_iso();
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE event_actions
+             SET status = 'failed', error_message = ?1, attempts = attempts + 1, updated_at = ?2
+             WHERE id = ?3",
+            params![error_message, now, action_id],
+        )?;
+        Ok(())
+    }
+
+    /// Fetches a single event with all its actions.
+    ///
+    /// # Errors
+    /// Returns `Error::NotFound` if missing.
+    pub fn get_event(&self, event_id: i64) -> Result<EventWithActions, Error> {
+        let conn = self.lock();
+        let event = conn
+            .query_row(
+                "SELECT id, event_type, source, dedup_key, summary, payload_json, status, created_at, updated_at
+                 FROM ingest_events WHERE id = ?1",
+                params![event_id],
+                row_to_event,
+            )
+            .optional()?
+            .ok_or_else(|| Error::NotFound(format!("event {event_id} not found")))?;
+        let actions = load_actions(&conn, event.id)?;
+        Ok(EventWithActions { event, actions })
+    }
+
+    /// Lists recent events (newest first) along with their actions.
+    ///
+    /// # Errors
+    /// Returns a DB error on failure.
+    pub fn list_events(
+        &self,
+        limit: i64,
+        status_filter: Option<&str>,
+    ) -> Result<Vec<EventWithActions>, Error> {
+        let conn = self.lock();
+        let limit = limit.clamp(1, 200);
+        let events: Vec<IngestEvent> = if let Some(status) = status_filter.filter(|s| !s.is_empty())
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id, event_type, source, dedup_key, summary, payload_json, status, created_at, updated_at
+                 FROM ingest_events WHERE status = ?1 ORDER BY id DESC LIMIT ?2",
+            )?;
+            stmt.query_map(params![status, limit], row_to_event)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, event_type, source, dedup_key, summary, payload_json, status, created_at, updated_at
+                 FROM ingest_events ORDER BY id DESC LIMIT ?1",
+            )?;
+            stmt.query_map(params![limit], row_to_event)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        let mut out = Vec::with_capacity(events.len());
+        for event in events {
+            let actions = load_actions(&conn, event.id)?;
+            out.push(EventWithActions { event, actions });
+        }
+        Ok(out)
+    }
+
+    /// Gets a persisted key from `sync_state`.
+    ///
+    /// # Errors
+    /// Returns a DB error on failure.
+    pub fn get_sync_state(&self, key: &str) -> Result<Option<String>, Error> {
+        let conn = self.lock();
+        let val = conn
+            .query_row(
+                "SELECT value FROM sync_state WHERE key = ?1",
+                params![key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    /// Upserts a persisted key into `sync_state`.
+    ///
+    /// # Errors
+    /// Returns a DB error on failure.
+    pub fn set_sync_state(&self, key: &str, value: &str) -> Result<(), Error> {
+        let now = now_iso();
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO sync_state (key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![key, value, now],
+        )?;
+        Ok(())
+    }
+
+    /// Lists currently open (unresolved) tracked shortfall keys.
+    ///
+    /// # Errors
+    /// Returns a DB error on failure.
+    pub fn list_open_shortfall_keys(&self) -> Result<Vec<String>, Error> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT shortfall_key FROM tracked_shortfalls WHERE resolved_at IS NULL ORDER BY shortfall_key",
+        )?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Upserts an active shortfall tracking record.
+    ///
+    /// # Errors
+    /// Returns a DB error on failure.
+    pub fn upsert_tracked_shortfall(
+        &self,
+        shortfall_key: &str,
+        todo_id: Option<&str>,
+        account_name: &str,
+        amount_yen: i64,
+        deadline_at: &str,
+    ) -> Result<(), Error> {
+        let now = now_iso();
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO tracked_shortfalls
+             (shortfall_key, todo_id, account_name, amount_yen, deadline_at, resolved_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)
+             ON CONFLICT(shortfall_key) DO UPDATE SET
+               todo_id = COALESCE(excluded.todo_id, tracked_shortfalls.todo_id),
+               account_name = excluded.account_name,
+               amount_yen = excluded.amount_yen,
+               deadline_at = excluded.deadline_at,
+               resolved_at = NULL,
+               updated_at = excluded.updated_at",
+            params![shortfall_key, todo_id, account_name, amount_yen, deadline_at, now],
+        )?;
+        Ok(())
+    }
+
+    /// Marks a tracked shortfall as resolved.
+    ///
+    /// # Errors
+    /// Returns a DB error on failure.
+    pub fn mark_shortfall_resolved(&self, shortfall_key: &str) -> Result<(), Error> {
+        let now = now_iso();
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tracked_shortfalls SET resolved_at = ?1, updated_at = ?1 WHERE shortfall_key = ?2",
+            params![now, shortfall_key],
+        )?;
+        Ok(())
+    }
+
+    /// Flags an account as having a stale (amount-unknown) balance.
+    ///
+    /// # Errors
+    /// Returns a DB error on failure.
+    pub fn flag_stale_account(&self, account_key: &str, reason: &str) -> Result<(), Error> {
+        let now = now_iso();
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO stale_accounts (account_key, reason, flagged_at, cleared_at)
+             VALUES (?1, ?2, ?3, NULL)
+             ON CONFLICT(account_key) DO UPDATE SET
+               reason = excluded.reason,
+               flagged_at = excluded.flagged_at,
+               cleared_at = NULL",
+            params![account_key, reason, now],
+        )?;
+        Ok(())
+    }
+
+    /// Clears all stale account flags (e.g. after a successful Moneytree reconciliation).
+    ///
+    /// # Errors
+    /// Returns a DB error on failure.
+    pub fn clear_all_stale_accounts(&self) -> Result<(), Error> {
+        let now = now_iso();
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE stale_accounts SET cleared_at = ?1 WHERE cleared_at IS NULL",
+            params![now],
+        )?;
+        Ok(())
+    }
+
+    /// Lists all active stale account flags.
+    ///
+    /// # Errors
+    /// Returns a DB error on failure.
+    pub fn list_stale_accounts(&self) -> Result<Vec<StaleAccount>, Error> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT account_key, reason, flagged_at FROM stale_accounts WHERE cleared_at IS NULL ORDER BY account_key",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(StaleAccount {
+                    account_key: r.get(0)?,
+                    reason: r.get(1)?,
+                    flagged_at: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+}
+
+fn configure_connection(conn: &Connection) -> Result<(), Error> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;",
+    )?;
+    Ok(())
+}
+
+fn migrate(conn: &Connection) -> Result<(), Error> {
+    let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version > SCHEMA_VERSION {
+        return Err(Error::Db(format!(
+            "database schema version {version} is newer than supported {SCHEMA_VERSION}"
+        )));
+    }
+    if version < 1 {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS ingest_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_type TEXT NOT NULL,
+                source TEXT NOT NULL,
+                dedup_key TEXT,
+                summary TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_ingest_events_status ON ingest_events(status);
+            CREATE INDEX IF NOT EXISTS idx_ingest_events_dedup ON ingest_events(dedup_key);
+
+            CREATE TABLE IF NOT EXISTS event_actions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id INTEGER NOT NULL REFERENCES ingest_events(id) ON DELETE CASCADE,
+                action_key TEXT NOT NULL,
+                target_service TEXT NOT NULL,
+                action_type TEXT NOT NULL,
+                request_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                remote_id TEXT,
+                response_json TEXT,
+                error_message TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(event_id, action_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_event_actions_event_id ON event_actions(event_id);
+
+            CREATE TABLE IF NOT EXISTS sync_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS tracked_shortfalls (
+                shortfall_key TEXT PRIMARY KEY,
+                todo_id TEXT,
+                account_name TEXT NOT NULL,
+                amount_yen INTEGER NOT NULL,
+                deadline_at TEXT NOT NULL,
+                resolved_at TEXT,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS stale_accounts (
+                account_key TEXT PRIMARY KEY,
+                reason TEXT NOT NULL,
+                flagged_at TEXT NOT NULL,
+                cleared_at TEXT
+            );
+
+            PRAGMA user_version = 1;",
+        )?;
+    }
+    Ok(())
+}
+
+fn enforce_permissions(path: &Path) -> Result<(), Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if path.exists() {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+                .map_err(|e| Error::Db(format!("failed to chmod db 0600: {e}")))?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+fn row_to_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<IngestEvent> {
+    let payload_raw: String = r.get(5)?;
+    let payload_json = serde_json::from_str(&payload_raw).unwrap_or(Value::Null);
+    Ok(IngestEvent {
+        id: r.get(0)?,
+        event_type: r.get(1)?,
+        source: r.get(2)?,
+        dedup_key: r.get(3)?,
+        summary: r.get(4)?,
+        payload_json,
+        status: r.get(6)?,
+        created_at: r.get(7)?,
+        updated_at: r.get(8)?,
+    })
+}
+
+fn load_actions(conn: &Connection, event_id: i64) -> Result<Vec<EventAction>, Error> {
+    let mut stmt = conn.prepare(
+        "SELECT id, event_id, action_key, target_service, action_type, request_json, status,
+                remote_id, response_json, error_message, attempts, created_at, updated_at
+         FROM event_actions WHERE event_id = ?1 ORDER BY id ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![event_id], |r| {
+            let req_raw: String = r.get(5)?;
+            let resp_raw: Option<String> = r.get(8)?;
+            Ok(EventAction {
+                id: r.get(0)?,
+                event_id: r.get(1)?,
+                action_key: r.get(2)?,
+                target_service: r.get(3)?,
+                action_type: r.get(4)?,
+                request_json: serde_json::from_str(&req_raw).unwrap_or(Value::Null),
+                status: r.get(6)?,
+                remote_id: r.get(7)?,
+                response_json: resp_raw.and_then(|s| serde_json::from_str(&s).ok()),
+                error_message: r.get(9)?,
+                attempts: r.get(10)?,
+                created_at: r.get(11)?,
+                updated_at: r.get(12)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn open_sets_wal_user_version_and_0600_permissions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("home-butler.db");
+        let store = Store::open(&db_path).expect("open store");
+        store
+            .set_sync_state("shoebox_cursor", "2026-05-01T00:00:00Z")
+            .expect("set cursor");
+        assert_eq!(
+            store
+                .get_sync_state("shoebox_cursor")
+                .expect("get cursor")
+                .as_deref(),
+            Some("2026-05-01T00:00:00Z"),
+            "sync_state cursor must round-trip"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&db_path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "SQLite file must have 0600 permissions");
+        }
+    }
+
+    #[test]
+    fn event_actions_track_success_failure_and_stale_accounts() {
+        let store = Store::open_in_memory().expect("in-memory store");
+        let ev_id = store
+            .create_event(
+                "file_pdf",
+                "web",
+                Some("sha1"),
+                "PDF取り込み",
+                &json!({}),
+                "partial_failure",
+            )
+            .expect("create event");
+        let a1 = store
+            .upsert_action(
+                ev_id,
+                "todo:1",
+                "todo_list",
+                "todo_upsert",
+                &json!({"title": "t"}),
+            )
+            .expect("action 1");
+        let a2 = store
+            .upsert_action(
+                ev_id,
+                "bill:1",
+                "money_ledger",
+                "bill_upsert",
+                &json!({"title": "b"}),
+            )
+            .expect("action 2");
+        store
+            .mark_action_succeeded(a1, Some("todo-uuid"), Some(&json!({"id": "todo-uuid"})))
+            .expect("ok");
+        store
+            .mark_action_failed(a2, "503 service unavailable")
+            .expect("fail");
+
+        let fetched = store.get_event(ev_id).expect("get event");
+        assert_eq!(fetched.actions.len(), 2, "should have 2 actions");
+        assert_eq!(
+            fetched.actions[0].status, "succeeded",
+            "first action succeeded"
+        );
+        assert_eq!(fetched.actions[1].status, "failed", "second action failed");
+
+        store
+            .flag_stale_account("メイン銀行", "amount unknown")
+            .expect("flag");
+        assert_eq!(
+            store.list_stale_accounts().expect("list").len(),
+            1,
+            "one stale account"
+        );
+        store.clear_all_stale_accounts().expect("clear");
+        assert!(
+            store.list_stale_accounts().expect("list").is_empty(),
+            "stale accounts cleared"
+        );
+    }
+}

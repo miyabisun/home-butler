@@ -1,0 +1,993 @@
+//! Pure domain models, file-type detection, and orchestration planning rules.
+
+use std::collections::{HashMap, HashSet};
+
+use rmcp::schemars;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use time::{Date, OffsetDateTime, format_description::well_known::Rfc3339};
+
+pub const MONEYTREE_SYNC_EXTERNAL_KEY: &str = "home-butler:moneytree-sync";
+pub const HOME_BUTLER_SOURCE: &str = "home-butler";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DetectedFileKind {
+    MoneytreeCsv,
+    MoneytreeXlsx,
+    MoneyforwardCsv,
+    PdfDocument,
+}
+
+impl DetectedFileKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MoneytreeCsv => "moneytree_csv",
+            Self::MoneytreeXlsx => "moneytree_xlsx",
+            Self::MoneyforwardCsv => "moneyforward_csv",
+            Self::PdfDocument => "pdf_document",
+        }
+    }
+}
+
+/// Computes lowercase hex SHA-256 of raw bytes.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Formats an integer yen amount with thousands separators (e.g. `35000` -> `"35,000"`).
+#[must_use]
+pub fn format_yen(amount: i64) -> String {
+    let neg = amount < 0;
+    let digits = amount.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + usize::from(neg));
+    if neg {
+        out.push('-');
+    }
+    for (idx, ch) in digits.chars().enumerate() {
+        let rem = digits.len() - idx;
+        if idx > 0 && rem.is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Decodes UTF-8 (with optional BOM) or `Shift_JIS/CP932` text bytes.
+#[must_use]
+pub fn decode_csv_text(bytes: &[u8]) -> String {
+    let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if let Ok(s) = std::str::from_utf8(stripped) {
+        return s.to_owned();
+    }
+    let (decoded, _, _) = encoding_rs::SHIFT_JIS.decode(stripped);
+    decoded.into_owned()
+}
+
+/// Detects whether an uploaded file is a PDF, Moneytree CSV/XLSX, or `MoneyForward` CSV.
+///
+/// # Errors
+/// Returns an error if the file is empty, malformed PDF, or unrecognized format.
+pub fn detect_file_kind(bytes: &[u8], filename: Option<&str>) -> Result<DetectedFileKind, String> {
+    if bytes.is_empty() {
+        return Err("uploaded file is empty".to_owned());
+    }
+    let ext = filename
+        .and_then(|name| name.trim().rsplit('.').next())
+        .map(str::to_ascii_lowercase);
+
+    if bytes.starts_with(b"%PDF-") {
+        return Ok(DetectedFileKind::PdfDocument);
+    }
+    if ext.as_deref() == Some("pdf") {
+        return Err("file has .pdf extension but does not start with %PDF-".to_owned());
+    }
+
+    if (bytes.len() >= 4 && &bytes[0..4] == b"PK\x03\x04") || ext.as_deref() == Some("xlsx") {
+        return Ok(DetectedFileKind::MoneytreeXlsx);
+    }
+
+    let text = decode_csv_text(bytes);
+    let header_line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .ok_or_else(|| "uploaded CSV contains no header line".to_owned())?;
+
+    let normalized = header_line
+        .replace('（', "(")
+        .replace('）', ")")
+        .replace('　', " ")
+        .to_ascii_lowercase();
+
+    let is_moneyforward = normalized.contains("計算対象")
+        && (normalized.contains("保有金融機関")
+            || normalized.contains("大項目")
+            || normalized.contains("金額(円)"));
+    if is_moneyforward {
+        return Ok(DetectedFileKind::MoneyforwardCsv);
+    }
+
+    let has_date = normalized.contains("日付") || normalized.contains("date");
+    let has_amount = normalized.contains("金額") || normalized.contains("amount");
+    if has_date && has_amount {
+        return Ok(DetectedFileKind::MoneytreeCsv);
+    }
+
+    Err("unsupported file format: expected Moneytree CSV/XLSX, MoneyForward CSV, or PDF".to_owned())
+}
+
+// ---- Downstream service DTOs ----
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunwayEvent {
+    pub bill_id: i64,
+    pub title: String,
+    pub issuer: String,
+    pub due_date: String,
+    pub effective_date: String,
+    pub amount_yen: i64,
+    pub balance_before_yen: i64,
+    pub balance_after_yen: i64,
+    pub shortfall_yen: i64,
+    pub funding_deadline_at: String,
+    #[serde(default)]
+    pub retry_deadline_at: Option<String>,
+    pub shortfall_key: String,
+    #[serde(default)]
+    pub evidence_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BankRunway {
+    pub account_id: i64,
+    pub account_name: String,
+    #[serde(default)]
+    pub institution: Option<String>,
+    pub current_balance_yen: i64,
+    pub funding_cutoff_days_before: i32,
+    pub funding_cutoff_time: String,
+    #[serde(default)]
+    pub retry_cutoff_time: Option<String>,
+    pub has_shortfall: bool,
+    pub max_shortfall_yen: i64,
+    #[serde(default)]
+    pub events: Vec<RunwayEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManualBillEvent {
+    pub bill_id: i64,
+    pub title: String,
+    pub issuer: String,
+    pub due_date: String,
+    pub effective_date: String,
+    pub amount_yen: i64,
+    #[serde(default)]
+    pub evidence_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunwayReport {
+    pub total_bank_cash_yen: i64,
+    pub scheduled_bills_yen: i64,
+    pub unbilled_card_spend_yen: i64,
+    pub total_unpaid_debt_yen: i64,
+    pub free_cash_yen: i64,
+    #[serde(default)]
+    pub last_reconciled_at: Option<String>,
+    #[serde(default)]
+    pub bank_runways: Vec<BankRunway>,
+    #[serde(default)]
+    pub manual_bills: Vec<ManualBillEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MoneyLedgerBill {
+    pub id: i64,
+    pub title: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MoneyLedgerHolding {
+    pub id: i64,
+    pub account_id: i64,
+    pub asset_kind: String,
+    pub symbol: String,
+    pub name: String,
+    pub currency: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MoneyLedgerImportReport {
+    pub provider: String,
+    pub dry_run: bool,
+    pub total_rows: usize,
+    pub imported: usize,
+    pub deduplicated: usize,
+    pub reconciled_tentative: usize,
+    pub needs_review: usize,
+    pub settled_bills: usize,
+    #[serde(default)]
+    pub last_reconciled_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShoeboxDocument {
+    pub id: i64,
+    #[serde(default)]
+    pub source_filename: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub doc_type: String,
+    #[serde(default)]
+    pub doc_nature: String,
+    #[serde(default)]
+    pub payment_status: String,
+    #[serde(default)]
+    pub payment_method: String,
+    #[serde(default)]
+    pub due_date: Option<String>,
+    #[serde(default)]
+    pub amount: Option<i64>,
+    #[serde(default)]
+    pub issuer: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+impl ShoeboxDocument {
+    #[must_use]
+    pub fn label(&self) -> String {
+        if let Some(issuer) = self
+            .issuer
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return issuer.to_owned();
+        }
+        if let Some(name) = self
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return name.to_owned();
+        }
+        if !self.source_filename.trim().is_empty() {
+            return self.source_filename.trim().to_owned();
+        }
+        format!("書類 #{}", self.id)
+    }
+
+    #[must_use]
+    pub fn cursor_timestamp(&self) -> &str {
+        self.updated_at
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.created_at)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TodoItem {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub due: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub external_key: Option<String>,
+    #[serde(default)]
+    pub done_at: Option<String>,
+    #[serde(default)]
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StaleAccount {
+    pub account_key: String,
+    pub reason: String,
+    pub flagged_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NotificationInput {
+    #[serde(default)]
+    pub package_name: Option<String>,
+    #[serde(default)]
+    pub app_name: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub received_at: Option<String>,
+    #[serde(default)]
+    pub account_hint: Option<String>,
+    #[serde(default)]
+    pub amount_unknown: Option<bool>,
+}
+
+// ---- Pure planning rules ----
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncReminderPlan {
+    pub reason: String,
+    pub title: String,
+    pub body: String,
+}
+
+/// Parses an ISO date prefix (`YYYY-MM-DD`) from a date or timestamp string.
+#[must_use]
+pub fn parse_date_prefix(raw: &str) -> Option<Date> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 10 {
+        return None;
+    }
+    let format = time::macros::format_description!("[year]-[month]-[day]");
+    Date::parse(&trimmed[..10], format).ok()
+}
+
+/// Parses an RFC3339 timestamp or falls back to midnight UTC of a `YYYY-MM-DD` date prefix.
+#[must_use]
+pub fn parse_timestamp_or_date(raw: &str) -> Option<OffsetDateTime> {
+    let trimmed = raw.trim();
+    if let Ok(dt) = OffsetDateTime::parse(trimmed, &Rfc3339) {
+        return Some(dt);
+    }
+    // Support SQLite-style "YYYY-MM-DD HH:MM:SS"
+    if trimmed.len() >= 19 && trimmed.as_bytes()[10] == b' ' {
+        let iso = format!("{}T{}Z", &trimmed[..10], &trimmed[11..19]);
+        if let Ok(dt) = OffsetDateTime::parse(&iso, &Rfc3339) {
+            return Some(dt);
+        }
+    }
+    let date = parse_date_prefix(trimmed)?;
+    Some(date.midnight().assume_utc())
+}
+
+/// Decides whether a Moneytree CSV sync reminder `ToDo` should be created/updated.
+#[must_use]
+pub fn evaluate_moneytree_sync_reminder<S: std::hash::BuildHasher>(
+    runway: &RunwayReport,
+    bill_created_at: &HashMap<i64, String, S>,
+    stale_accounts: &[StaleAccount],
+    now: OffsetDateTime,
+    sync_interval_days: i64,
+    pre_debit_days: i64,
+) -> Option<SyncReminderPlan> {
+    let last_dt = runway
+        .last_reconciled_at
+        .as_deref()
+        .and_then(parse_timestamp_or_date);
+
+    let mut reasons: Vec<String> = Vec::new();
+
+    match last_dt {
+        None => {
+            reasons.push("Moneytree の残高突合がまだ実行されていません。".to_owned());
+        }
+        Some(dt) => {
+            let elapsed_days = (now - dt).whole_days();
+            if elapsed_days >= sync_interval_days {
+                reasons.push(format!(
+                    "最終突合から {elapsed_days} 日経過しています（基準: {sync_interval_days} 日）。"
+                ));
+            }
+        }
+    }
+
+    let today = now.date();
+    for bank in &runway.bank_runways {
+        let is_stale = stale_accounts.iter().any(|s| {
+            s.account_key == "*"
+                || s.account_key.eq_ignore_ascii_case(&bank.account_name)
+                || s.account_key == bank.account_id.to_string()
+                || bank
+                    .institution
+                    .as_deref()
+                    .is_some_and(|inst| s.account_key.eq_ignore_ascii_case(inst))
+        });
+
+        for ev in &bank.events {
+            let Some(deadline_date) = parse_date_prefix(&ev.funding_deadline_at)
+                .or_else(|| parse_date_prefix(&ev.effective_date))
+            else {
+                continue;
+            };
+            let days_until = (deadline_date - today).whole_days();
+            if days_until < 0 || days_until > pre_debit_days {
+                continue;
+            }
+
+            let bill_newer_than_reconcile = match (
+                last_dt,
+                bill_created_at
+                    .get(&ev.bill_id)
+                    .and_then(|s| parse_timestamp_or_date(s)),
+            ) {
+                (None, _) => true,
+                (Some(reconciled), Some(created)) => reconciled < created,
+                (Some(_), None) => false,
+            };
+
+            if is_stale {
+                reasons.push(format!(
+                    "{} の引落（{} / ¥{}）の入金期限 {} が {} 日以内で、金額不明の入出金通知があります。",
+                    bank.account_name,
+                    ev.title,
+                    format_yen(ev.amount_yen),
+                    ev.funding_deadline_at,
+                    pre_debit_days
+                ));
+            } else if bill_newer_than_reconcile {
+                reasons.push(format!(
+                    "{} の引落（{} / ¥{}）の入金期限 {} が {} 日以内で、請求登録後に未突合です。",
+                    bank.account_name,
+                    ev.title,
+                    format_yen(ev.amount_yen),
+                    ev.funding_deadline_at,
+                    pre_debit_days
+                ));
+            }
+        }
+    }
+
+    if reasons.is_empty() {
+        return None;
+    }
+
+    let summary = reasons.join("\n");
+    Some(SyncReminderPlan {
+        reason: reasons[0].clone(),
+        title: "Moneytree 明細を共有して残高を突合する".to_owned(),
+        body: format!(
+            "{summary}\n\nMoneytree アプリから CSV / XLSX を home-butler へ共有してください。"
+        ),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetService {
+    MoneyLedger,
+    TodoList,
+    Shoebox,
+    MarketData,
+}
+
+impl TargetService {
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::MoneyLedger => "money_ledger",
+            Self::TodoList => "todo_list",
+            Self::Shoebox => "shoebox",
+            Self::MarketData => "market_data",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedAction {
+    pub action_key: String,
+    pub target_service: TargetService,
+    pub action_type: String,
+    pub request_json: Value,
+}
+
+/// Plans idempotent downstream actions for a single Shoebox document.
+#[must_use]
+pub fn plan_shoebox_document_actions(
+    doc: &ShoeboxDocument,
+    shoebox_base_url: &str,
+) -> Vec<PlannedAction> {
+    if doc.payment_status.eq_ignore_ascii_case("paid") {
+        return Vec::new();
+    }
+
+    let ext_key = format!("shoebox:doc:{}", doc.id);
+    let view_url = format!("{}/?doc={}", shoebox_base_url.trim_end_matches('/'), doc.id);
+    let label = doc.label();
+    let valid_due = doc
+        .due_date
+        .as_deref()
+        .filter(|d| parse_date_prefix(d).is_some())
+        .map(|d| d[..10].to_owned());
+    let positive_amount = doc.amount.filter(|&a| a > 0);
+
+    let mut actions = Vec::new();
+
+    if doc.doc_nature.eq_ignore_ascii_case("payment_request") {
+        let title = match positive_amount {
+            Some(amt) => format!("{label} の支払い（¥{}）", format_yen(amt)),
+            None => format!("{label} の支払い"),
+        };
+        let mut body_parts = Vec::new();
+        if let Some(summary) = doc
+            .summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            body_parts.push(summary.to_owned());
+        }
+        body_parts.push(format!("書類ID: {}", doc.id));
+
+        // Intentionally omit `done` so already-completed ToDos remain completed.
+        let mut todo_payload = json!({
+            "title": title,
+            "external_key": ext_key,
+            "source": HOME_BUTLER_SOURCE,
+            "url": view_url,
+            "body": body_parts.join("\n"),
+        });
+        if let Some(ref due) = valid_due {
+            todo_payload["due"] = json!(due);
+        }
+
+        actions.push(PlannedAction {
+            action_key: format!("todo:upsert:{ext_key}"),
+            target_service: TargetService::TodoList,
+            action_type: "todo_upsert".to_owned(),
+            request_json: todo_payload,
+        });
+
+        if let (Some(amt), Some(due)) = (positive_amount, valid_due.as_ref()) {
+            let bill_payload = json!({
+                "title": format!("{label} 支払い"),
+                "issuer": label,
+                "payment_method": "manual_payment",
+                "due_date": due,
+                "amount_yen": amt,
+                "source": "shoebox",
+                "external_key": ext_key,
+                "evidence_url": view_url,
+            });
+            actions.push(PlannedAction {
+                action_key: format!("bill:upsert:{ext_key}:manual"),
+                target_service: TargetService::MoneyLedger,
+                action_type: "bill_upsert".to_owned(),
+                request_json: bill_payload,
+            });
+        }
+    } else if doc.payment_method.eq_ignore_ascii_case("auto_debit")
+        && let (Some(amt), Some(due)) = (positive_amount, valid_due.as_ref())
+    {
+        let bill_payload = json!({
+            "title": format!("{label} 引落予定"),
+            "issuer": label,
+            "payment_method": "auto_debit",
+            "due_date": due,
+            "amount_yen": amt,
+            "source": "shoebox",
+            "external_key": ext_key,
+            "evidence_url": view_url,
+        });
+        actions.push(PlannedAction {
+            action_key: format!("bill:upsert:{ext_key}:auto_debit"),
+            target_service: TargetService::MoneyLedger,
+            action_type: "bill_upsert".to_owned(),
+            request_json: bill_payload,
+        });
+    }
+
+    actions
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortfallUpsert {
+    pub shortfall_key: String,
+    pub account_name: String,
+    pub amount_yen: i64,
+    pub deadline_at: String,
+    pub todo_payload: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortfallSyncPlan {
+    pub upserts: Vec<ShortfallUpsert>,
+    pub resolve_keys: Vec<String>,
+}
+
+/// Computes which shortfall deposit `ToDos` to upsert and which previously tracked ones to complete.
+#[must_use]
+pub fn plan_shortfall_sync(
+    runway: &RunwayReport,
+    tracked_open_keys: &[String],
+    open_todos: &[TodoItem],
+) -> ShortfallSyncPlan {
+    let mut active_keys = HashSet::new();
+    let mut upserts = Vec::new();
+
+    for bank in &runway.bank_runways {
+        for ev in &bank.events {
+            if ev.shortfall_yen <= 0 {
+                continue;
+            }
+            if !active_keys.insert(ev.shortfall_key.clone()) {
+                continue;
+            }
+            let title = format!(
+                "{} へ {} までに ¥{} 入金する",
+                bank.account_name,
+                ev.funding_deadline_at,
+                format_yen(ev.shortfall_yen)
+            );
+            let mut body_lines = vec![
+                format!("対象請求: {}（¥{}）", ev.title, format_yen(ev.amount_yen)),
+                format!("引落予定日: {}", ev.effective_date),
+                format!("現在残高: ¥{}", format_yen(bank.current_balance_yen)),
+                format!("入金期限: {}", ev.funding_deadline_at),
+            ];
+            if let Some(ref retry) = ev.retry_deadline_at {
+                body_lines.push(format!("再引落期限: {retry}"));
+            }
+            let mut payload = json!({
+                "title": title,
+                "external_key": ev.shortfall_key,
+                "source": HOME_BUTLER_SOURCE,
+                "done": false,
+                "body": body_lines.join("\n"),
+            });
+            if let Some(due) = parse_date_prefix(&ev.funding_deadline_at) {
+                payload["due"] = json!(due.to_string());
+            }
+            if let Some(ref url) = ev.evidence_url {
+                payload["url"] = json!(url);
+            }
+            upserts.push(ShortfallUpsert {
+                shortfall_key: ev.shortfall_key.clone(),
+                account_name: bank.account_name.clone(),
+                amount_yen: ev.shortfall_yen,
+                deadline_at: ev.funding_deadline_at.clone(),
+                todo_payload: payload,
+            });
+        }
+    }
+
+    let mut resolve_set = HashSet::new();
+    let mut resolve_keys = Vec::new();
+
+    for key in tracked_open_keys {
+        if !active_keys.contains(key) && resolve_set.insert(key.clone()) {
+            resolve_keys.push(key.clone());
+        }
+    }
+    for todo in open_todos {
+        if todo.done_at.is_some() {
+            continue;
+        }
+        if let Some(ref key) = todo.external_key
+            && (key.starts_with("shortfall:") || key.starts_with("money-ledger:shortfall:"))
+            && !active_keys.contains(key)
+            && resolve_set.insert(key.clone())
+        {
+            resolve_keys.push(key.clone());
+        }
+    }
+
+    ShortfallSyncPlan {
+        upserts,
+        resolve_keys,
+    }
+}
+
+/// Returns true if an Android notification represents a bank movement whose yen amount is unknown.
+#[must_use]
+pub fn is_amount_unknown_bank_notification(input: &NotificationInput) -> bool {
+    if let Some(explicit) = input.amount_unknown {
+        return explicit;
+    }
+    let combined = format!("{} {}", input.title, input.body);
+    let bank_keywords = [
+        "入金",
+        "出金",
+        "振込",
+        "引落",
+        "引き落とし",
+        "口座",
+        "残高",
+        "deposit",
+        "withdrawal",
+    ];
+    let mentions_bank = bank_keywords
+        .iter()
+        .any(|kw| combined.to_ascii_lowercase().contains(kw));
+    if !mentions_bank {
+        return false;
+    }
+    let has_amount = combined.contains('¥')
+        || combined.contains('￥')
+        || combined.contains("円")
+        || combined.to_ascii_lowercase().contains("jpy");
+    !has_amount
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_file_kind_distinguishes_pdf_xlsx_moneytree_and_moneyforward() {
+        assert_eq!(
+            detect_file_kind(b"%PDF-1.7\nbody", Some("bill.pdf")),
+            Ok(DetectedFileKind::PdfDocument),
+            "PDF magic bytes should be detected as PdfDocument"
+        );
+        assert!(
+            detect_file_kind(b"not a pdf", Some("fake.pdf")).is_err(),
+            ".pdf without %PDF- header must be rejected"
+        );
+        assert_eq!(
+            detect_file_kind(b"PK\x03\x04rest", Some("export.xlsx")),
+            Ok(DetectedFileKind::MoneytreeXlsx),
+            "ZIP magic bytes should be detected as MoneytreeXlsx"
+        );
+        let mf_utf8 = "計算対象,日付,内容,金額（円）,保有金融機関,大項目,中項目,メモ,振替,ID\n1,2026/04/01,ランチ,-1200,メイン銀行,食費,外食,,0,mf-1\n";
+        assert_eq!(
+            detect_file_kind(mf_utf8.as_bytes(), Some("mf.csv")),
+            Ok(DetectedFileKind::MoneyforwardCsv),
+            "MoneyForward 10-column UTF-8 CSV should be detected"
+        );
+        let (mf_sjis, _, _) = encoding_rs::SHIFT_JIS.encode(mf_utf8);
+        assert_eq!(
+            detect_file_kind(&mf_sjis, Some("mf_sjis.csv")),
+            Ok(DetectedFileKind::MoneyforwardCsv),
+            "MoneyForward Shift_JIS CSV should be detected"
+        );
+        let mt_csv = "日付,金額,内容,金融機関,アカウント,カテゴリー\n2026-04-01,-1500,スーパー,メイン銀行,普通,食費\n";
+        assert_eq!(
+            detect_file_kind(mt_csv.as_bytes(), Some("moneytree.csv")),
+            Ok(DetectedFileKind::MoneytreeCsv),
+            "Moneytree CSV should be detected"
+        );
+        assert!(
+            detect_file_kind(b"col1,col2\n1,2\n", Some("unknown.csv")).is_err(),
+            "Unknown CSV header must be rejected"
+        );
+    }
+
+    #[test]
+    fn evaluate_moneytree_sync_reminder_triggers_on_interval_new_bill_or_stale_account() {
+        let now = parse_timestamp_or_date("2026-05-10T10:00:00Z").expect("valid timestamp");
+        let base_runway = RunwayReport {
+            total_bank_cash_yen: 200_000,
+            scheduled_bills_yen: 50_000,
+            unbilled_card_spend_yen: 0,
+            total_unpaid_debt_yen: 50_000,
+            free_cash_yen: 150_000,
+            last_reconciled_at: Some("2026-05-08T10:00:00Z".to_owned()),
+            bank_runways: vec![BankRunway {
+                account_id: 1,
+                account_name: "メイン銀行".to_owned(),
+                institution: Some("メイン銀行".to_owned()),
+                current_balance_yen: 200_000,
+                funding_cutoff_days_before: 1,
+                funding_cutoff_time: "15:00".to_owned(),
+                retry_cutoff_time: None,
+                has_shortfall: false,
+                max_shortfall_yen: 0,
+                events: vec![RunwayEvent {
+                    bill_id: 10,
+                    title: "カード引落".to_owned(),
+                    issuer: "カード会社".to_owned(),
+                    due_date: "2026-05-14".to_owned(),
+                    effective_date: "2026-05-14".to_owned(),
+                    amount_yen: 50_000,
+                    balance_before_yen: 200_000,
+                    balance_after_yen: 150_000,
+                    shortfall_yen: 0,
+                    funding_deadline_at: "2026-05-13 15:00".to_owned(),
+                    retry_deadline_at: None,
+                    shortfall_key: "shortfall:1:10".to_owned(),
+                    evidence_url: None,
+                }],
+            }],
+            manual_bills: vec![],
+        };
+
+        // Recent reconciliation, bill created before reconciliation, no stale account -> None
+        let mut bills = HashMap::new();
+        bills.insert(10, "2026-05-01T00:00:00Z".to_owned());
+        assert!(
+            evaluate_moneytree_sync_reminder(&base_runway, &bills, &[], now, 14, 5).is_none(),
+            "recent reconciliation with no newer bill or stale account should not remind"
+        );
+
+        // Bill registered AFTER last_reconciled_at within pre_debit_days -> triggers
+        bills.insert(10, "2026-05-09T09:00:00Z".to_owned());
+        assert!(
+            evaluate_moneytree_sync_reminder(&base_runway, &bills, &[], now, 14, 5).is_some(),
+            "bill created after last_reconciled_at within 5 days must trigger reminder"
+        );
+
+        // Bill older, but account is stale -> triggers
+        bills.insert(10, "2026-05-01T00:00:00Z".to_owned());
+        let stale = vec![StaleAccount {
+            account_key: "メイン銀行".to_owned(),
+            reason: "amount-unknown notification".to_owned(),
+            flagged_at: "2026-05-09T12:00:00Z".to_owned(),
+        }];
+        assert!(
+            evaluate_moneytree_sync_reminder(&base_runway, &bills, &stale, now, 14, 5).is_some(),
+            "stale_balance flag on upcoming debit account must trigger reminder"
+        );
+
+        // Over 14 days elapsed -> triggers even with no upcoming debit
+        let mut old_runway = base_runway;
+        old_runway.last_reconciled_at = Some("2026-04-20T00:00:00Z".to_owned());
+        old_runway.bank_runways.clear();
+        assert!(
+            evaluate_moneytree_sync_reminder(&old_runway, &HashMap::new(), &[], now, 14, 5)
+                .is_some(),
+            "elapsed >= 14 days must trigger reminder"
+        );
+    }
+
+    #[test]
+    fn plan_shoebox_document_actions_routes_payment_request_and_auto_debit() {
+        let payment_doc = ShoeboxDocument {
+            id: 42,
+            source_filename: "tax.pdf".to_owned(),
+            display_name: Some("固定資産税.pdf".to_owned()),
+            doc_type: "tax".to_owned(),
+            doc_nature: "payment_request".to_owned(),
+            payment_status: "unpaid".to_owned(),
+            payment_method: "bank_transfer".to_owned(),
+            due_date: Some("2026-05-31".to_owned()),
+            amount: Some(32_000),
+            issuer: Some("市区町村".to_owned()),
+            summary: Some("第1期分".to_owned()),
+            created_at: "2026-05-01T00:00:00Z".to_owned(),
+            updated_at: Some("2026-05-01T00:00:00Z".to_owned()),
+        };
+        let actions = plan_shoebox_document_actions(&payment_doc, "http://shoebox.local:5001");
+        assert_eq!(
+            actions.len(),
+            2,
+            "unpaid payment_request with amount+due should create todo + manual_payment bill"
+        );
+        assert_eq!(actions[0].target_service, TargetService::TodoList);
+        assert_eq!(
+            actions[0].request_json["external_key"],
+            json!("shoebox:doc:42")
+        );
+        assert!(
+            actions[0].request_json.get("done").is_none(),
+            "payment_request todo must omit done to preserve already-completed todos"
+        );
+        assert_eq!(actions[1].target_service, TargetService::MoneyLedger);
+        assert_eq!(
+            actions[1].request_json["payment_method"],
+            json!("manual_payment")
+        );
+
+        let auto_debit_doc = ShoeboxDocument {
+            id: 43,
+            doc_nature: "billing_notice".to_owned(),
+            payment_status: "unpaid".to_owned(),
+            payment_method: "auto_debit".to_owned(),
+            due_date: Some("2026-05-27".to_owned()),
+            amount: Some(12_800),
+            issuer: Some("電力会社".to_owned()),
+            ..payment_doc
+        };
+        let actions = plan_shoebox_document_actions(&auto_debit_doc, "http://shoebox.local:5001");
+        assert_eq!(
+            actions.len(),
+            1,
+            "auto_debit document should register money-ledger auto_debit bill only"
+        );
+        assert_eq!(actions[0].target_service, TargetService::MoneyLedger);
+        assert_eq!(
+            actions[0].request_json["payment_method"],
+            json!("auto_debit")
+        );
+    }
+
+    #[test]
+    fn plan_shortfall_sync_creates_active_and_resolves_cleared_keys() {
+        let runway = RunwayReport {
+            total_bank_cash_yen: 10_000,
+            scheduled_bills_yen: 45_000,
+            unbilled_card_spend_yen: 0,
+            total_unpaid_debt_yen: 45_000,
+            free_cash_yen: -35_000,
+            last_reconciled_at: None,
+            bank_runways: vec![BankRunway {
+                account_id: 1,
+                account_name: "生活費口座".to_owned(),
+                institution: None,
+                current_balance_yen: 10_000,
+                funding_cutoff_days_before: 1,
+                funding_cutoff_time: "15:00".to_owned(),
+                retry_cutoff_time: None,
+                has_shortfall: true,
+                max_shortfall_yen: 35_000,
+                events: vec![RunwayEvent {
+                    bill_id: 7,
+                    title: "家賃".to_owned(),
+                    issuer: "管理会社".to_owned(),
+                    due_date: "2026-05-27".to_owned(),
+                    effective_date: "2026-05-27".to_owned(),
+                    amount_yen: 45_000,
+                    balance_before_yen: 10_000,
+                    balance_after_yen: -35_000,
+                    shortfall_yen: 35_000,
+                    funding_deadline_at: "2026-05-26 15:00".to_owned(),
+                    retry_deadline_at: None,
+                    shortfall_key: "shortfall:1:7".to_owned(),
+                    evidence_url: None,
+                }],
+            }],
+            manual_bills: vec![],
+        };
+        let tracked = vec!["shortfall:1:7".to_owned(), "shortfall:1:5".to_owned()];
+        let plan = plan_shortfall_sync(&runway, &tracked, &[]);
+        assert_eq!(plan.upserts.len(), 1, "one active shortfall should upsert");
+        assert!(
+            plan.upserts[0].todo_payload["title"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("¥35,000"),
+            "title should contain formatted shortfall amount"
+        );
+        assert_eq!(
+            plan.resolve_keys,
+            vec!["shortfall:1:5".to_owned()],
+            "cleared shortfall key should be marked for resolution"
+        );
+    }
+
+    #[test]
+    fn is_amount_unknown_bank_notification_detects_missing_amount() {
+        let unknown = NotificationInput {
+            package_name: Some("jp.bank.app".to_owned()),
+            app_name: Some("メイン銀行".to_owned()),
+            title: "口座から出金がありました".to_owned(),
+            body: "詳細はアプリでご確認ください".to_owned(),
+            received_at: None,
+            account_hint: Some("メイン銀行".to_owned()),
+            amount_unknown: None,
+        };
+        assert!(
+            is_amount_unknown_bank_notification(&unknown),
+            "withdrawal notification without yen amount should flag stale_balance"
+        );
+        let known = NotificationInput {
+            body: "¥10,000 の出金がありました".to_owned(),
+            ..unknown
+        };
+        assert!(
+            !is_amount_unknown_bank_notification(&known),
+            "notification with explicit yen amount should not flag stale_balance"
+        );
+    }
+}

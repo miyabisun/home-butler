@@ -1,0 +1,35 @@
+{
+  "name": "home-butler-client",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24 <25"
+  },
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "vite build",
+    "preview": "vite preview --host 127.0.0.1",
+    "format": "prettier --plugin=prettier-plugin-svelte --write \"src/**/*.{svelte,ts,css}\" \"*.{js,ts,html}\"",
+    "format:check": "prettier --plugin=prettier-plugin-svelte --check \"src/**/*.{svelte,ts,css}\" \"*.{js,ts,html}\"",
+    "check": "svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
+    "test": "vitest run",
+    "lint:design": "designmd lint ../DESIGN.md"
+  },
+  "devDependencies": {
+    "@google/design.md": "0.4.0",
+    "@sveltejs/vite-plugin-svelte": "7.2.0",
+    "@testing-library/svelte": "5.4.2",
+    "@types/node": "24.13.3",
+    "happy-dom": "21.0.4",
+    "normalize.css": "8.0.1",
+    "prettier": "3.9.6",
+    "prettier-plugin-svelte": "4.1.1",
+    "sass": "1.102.0",
+    "svelte": "5.56.8",
+    "svelte-check": "4.7.4",
+    "typescript": "6.0.3",
+    "vite": "8.1.5",
+    "vitest": "4.1.10"
+  }
+}

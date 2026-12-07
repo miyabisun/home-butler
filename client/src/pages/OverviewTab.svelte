@@ -1,0 +1,337 @@
+<script lang="ts">
+  import {
+    docNatureLabel,
+    formatDateShort,
+    formatYen,
+    type DashboardResponse,
+    type FileIngestResponse,
+  } from "../lib/api";
+
+  interface Props {
+    dashboard: DashboardResponse;
+    busyAction: string | null;
+    lastIngest: FileIngestResponse | null;
+    ingestError: string | null;
+    onUpload: (file: File) => void;
+    onReconcileCheck: () => void;
+    onShoeboxSync: () => void;
+    onRefresh: () => void;
+  }
+
+  let {
+    dashboard,
+    busyAction,
+    lastIngest,
+    ingestError,
+    onUpload,
+    onReconcileCheck,
+    onShoeboxSync,
+    onRefresh,
+  }: Props = $props();
+
+  let selectedFile = $state<File | null>(null);
+  let dragging = $state(false);
+  let fileInputEl = $state<HTMLInputElement | null>(null);
+
+  let shortfalls = $derived(dashboard.runway?.shortfalls ?? []);
+  let totalShortfall = $derived(
+    shortfalls.reduce((sum, item) => sum + item.shortfall_yen, 0),
+  );
+  let earliestDeadline = $derived(
+    shortfalls.length > 0 ? shortfalls[0].funding_deadline_at : null,
+  );
+
+  function handleFileChange(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    selectedFile = input.files?.[0] ?? null;
+  }
+
+  function handleDragOver(event: DragEvent) {
+    event.preventDefault();
+    dragging = true;
+  }
+
+  function handleDragLeave() {
+    dragging = false;
+  }
+
+  function handleDrop(event: DragEvent) {
+    event.preventDefault();
+    dragging = false;
+    const file = event.dataTransfer?.files?.[0] ?? null;
+    if (file) {
+      selectedFile = file;
+      onUpload(file);
+    }
+  }
+
+  function handleSubmit(event: SubmitEvent) {
+    event.preventDefault();
+    if (!selectedFile) {
+      return;
+    }
+    const file = selectedFile;
+    selectedFile = null;
+    if (fileInputEl) {
+      fileInputEl.value = "";
+    }
+    onUpload(file);
+  }
+</script>
+
+<section aria-label="家計・書類サマリー" class="kpi-grid">
+  <article class="card">
+    <p class="kpi-label">入金不足・期限</p>
+    <p class="kpi-value tabular-nums">
+      {#if shortfalls.length > 0}
+        <span class="badge badge-danger">不足</span>
+        {formatYen(totalShortfall)}
+      {:else if dashboard.runway}
+        不足なし
+      {:else}
+        未接続
+      {/if}
+    </p>
+    <p class="kpi-sub tabular-nums">
+      {#if earliestDeadline}
+        最速期限: {earliestDeadline}
+      {:else if dashboard.service_health.money_ledger === "error"}
+        money-ledger 取得失敗
+      {:else}
+        口座残高は引落予定を満たしています
+      {/if}
+    </p>
+  </article>
+
+  <article class="card">
+    <p class="kpi-label">実質自由資金</p>
+    <p class="kpi-value tabular-nums">
+      {#if dashboard.runway}
+        {formatYen(dashboard.runway.free_cash_yen)}
+      {:else}
+        —
+      {/if}
+    </p>
+    <p class="kpi-sub tabular-nums">
+      {#if dashboard.runway}
+        銀行残高 {formatYen(dashboard.runway.total_bank_cash_yen)}
+      {:else}
+        money-ledger 未取得
+      {/if}
+    </p>
+  </article>
+
+  <article class="card">
+    <p class="kpi-label">最終 Moneytree 突合日・要確認</p>
+    <p class="kpi-value tabular-nums">
+      {formatDateShort(dashboard.runway?.last_reconciled_at)}
+    </p>
+    <p class="kpi-sub tabular-nums">
+      要確認 {dashboard.review_count ?? 0} 件
+      {#if dashboard.moneytree_sync_pending}
+        ・<span class="badge badge-accent">突合催促あり</span>
+      {/if}
+    </p>
+  </article>
+
+  <article class="card">
+    <p class="kpi-label">未完 ToDo・新着書類</p>
+    <p class="kpi-value tabular-nums">
+      ToDo {dashboard.open_todos.length} 件 / 書類 {dashboard.recent_documents
+        .length} 件
+    </p>
+    <p class="kpi-sub">
+      {#if dashboard.service_health.todo_list === "error" || dashboard.service_health.shoebox === "error"}
+        一部サービスへ接続できません
+      {:else}
+        連携サービス稼働中
+      {/if}
+    </p>
+  </article>
+</section>
+
+<section class="card" aria-labelledby="intake-heading">
+  <div class="section-header">
+    <h2 id="intake-heading" class="section-title">明細・書類の取り込み</h2>
+    <div class="toolbar">
+      <button
+        type="button"
+        class="btn"
+        disabled={busyAction !== null}
+        onclick={onReconcileCheck}
+      >
+        {busyAction === "reconcile" ? "確認中…" : "突合チェック"}
+      </button>
+      <button
+        type="button"
+        class="btn"
+        disabled={busyAction !== null}
+        onclick={onShoeboxSync}
+      >
+        {busyAction === "shoebox" ? "同期中…" : "書面同期"}
+      </button>
+      <button
+        type="button"
+        class="btn"
+        disabled={busyAction !== null}
+        onclick={onRefresh}
+      >
+        再読込
+      </button>
+    </div>
+  </div>
+
+  <form
+    class="drop-zone"
+    class:dragging
+    ondragover={handleDragOver}
+    ondragleave={handleDragLeave}
+    ondrop={handleDrop}
+    onsubmit={handleSubmit}
+  >
+    <label for="intake-file" class="muted">
+      Moneytree CSV / XLSX・MoneyForward CSV・請求書 PDF をドロップまたは選択
+    </label>
+    <div class="drop-controls">
+      <input
+        id="intake-file"
+        bind:this={fileInputEl}
+        class="file-input"
+        type="file"
+        accept=".csv,.xlsx,.pdf,application/pdf,text/csv"
+        onchange={handleFileChange}
+      />
+      <button
+        type="submit"
+        class="btn btn-primary"
+        disabled={!selectedFile || busyAction !== null}
+      >
+        {busyAction === "upload" ? "取り込み中…" : "取り込む"}
+      </button>
+    </div>
+  </form>
+
+  {#if ingestError}
+    <div class="alert-banner" role="alert" style="margin-top: var(--sp-3)">
+      <span>取り込みエラー: {ingestError}</span>
+    </div>
+  {/if}
+
+  {#if lastIngest}
+    <div class="status-banner" role="status" style="margin-top: var(--sp-3)">
+      <strong>{lastIngest.event.summary}</strong>
+      {#if lastIngest.import_report}
+        <span class="tabular-nums">
+          （突合 {lastIngest.import_report.reconciled_tentative} 件・要確認
+          {lastIngest.import_report.needs_review} 件
+          {#if lastIngest.moneytree_sync_todo_closed}・催促 ToDo 自動完了{/if}）
+        </span>
+      {/if}
+    </div>
+  {/if}
+</section>
+
+<div class="panel-grid">
+  <section class="card" aria-labelledby="shortfall-heading">
+    <div class="section-header">
+      <h2 id="shortfall-heading" class="section-title">入金不足と期限</h2>
+      <span class="badge tabular-nums">{shortfalls.length} 件</span>
+    </div>
+    {#if shortfalls.length === 0}
+      <p class="muted">現在、入金不足の口座はありません。</p>
+    {:else}
+      <ul class="item-list">
+        {#each shortfalls as item (item.shortfall_key)}
+          <li class="item-row">
+            <div class="item-row-head">
+              <span class="item-title">{item.account_name}</span>
+              <span class="badge badge-danger tabular-nums">
+                不足 {formatYen(item.shortfall_yen)}
+              </span>
+            </div>
+            <div class="item-meta tabular-nums">
+              <span>期限: {item.funding_deadline_at}</span>
+              <span>{item.title}</span>
+            </div>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  </section>
+
+  <section class="card" aria-labelledby="todos-heading">
+    <div class="section-header">
+      <h2 id="todos-heading" class="section-title">未完 ToDo</h2>
+      <span class="badge tabular-nums">{dashboard.open_todos.length} 件</span>
+    </div>
+    {#if dashboard.service_health.todo_list === "error"}
+      <p class="muted">todo-list から取得できませんでした。</p>
+    {:else if dashboard.open_todos.length === 0}
+      <p class="muted">未完了の ToDo はありません。</p>
+    {:else}
+      <ul class="item-list">
+        {#each dashboard.open_todos.slice(0, 8) as todo (todo.id)}
+          <li class="item-row">
+            <div class="item-row-head">
+              {#if todo.url}
+                <a
+                  class="item-title"
+                  href={todo.url}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  {todo.title}
+                </a>
+              {:else}
+                <span class="item-title">{todo.title}</span>
+              {/if}
+            </div>
+            <div class="item-meta tabular-nums">
+              {#if todo.due}
+                <span>期限: {todo.due}</span>
+              {/if}
+              {#if todo.source}
+                <span>{todo.source}</span>
+              {/if}
+            </div>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  </section>
+
+  <section class="card" aria-labelledby="docs-heading">
+    <div class="section-header">
+      <h2 id="docs-heading" class="section-title">新着書類</h2>
+      <span class="badge tabular-nums"
+        >{dashboard.recent_documents.length} 件</span
+      >
+    </div>
+    {#if dashboard.service_health.shoebox === "error"}
+      <p class="muted">shoebox から取得できませんでした。</p>
+    {:else if dashboard.recent_documents.length === 0}
+      <p class="muted">新着書類はありません。</p>
+    {:else}
+      <ul class="item-list">
+        {#each dashboard.recent_documents.slice(0, 8) as doc (doc.id)}
+          <li class="item-row">
+            <div class="item-row-head">
+              <span class="item-title">
+                {doc.issuer || doc.display_name || doc.source_filename}
+              </span>
+              <span class="badge">{docNatureLabel(doc.doc_nature)}</span>
+            </div>
+            <div class="item-meta tabular-nums">
+              {#if doc.amount !== null}
+                <span>{formatYen(doc.amount)}</span>
+              {/if}
+              {#if doc.due_date}
+                <span>期日: {doc.due_date}</span>
+              {/if}
+            </div>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  </section>
+</div>

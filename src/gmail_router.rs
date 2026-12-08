@@ -1049,7 +1049,7 @@ impl Orchestrator {
                 .flag_stale_account_with_kind(key, "unconfirmed_bill", title)?;
             let (_, _, rem_failed) = self.maybe_issue_sync_reminder_for_event(event_id).await?;
             let svc_failed = self
-                .maybe_upsert_confirmed_service(event_id, ext_key, issuer, &email.received_at)
+                .maybe_upsert_confirmed_service(event_id, ext_key, issuer, email)
                 .await?;
             return Ok((
                 format!("未確定請求到着（金額伏せ字・要突合）: {issuer}"),
@@ -1103,7 +1103,7 @@ impl Orchestrator {
                     Err(_) => true,
                 };
                 let svc_failed = self
-                    .maybe_upsert_confirmed_service(event_id, ext_key, issuer, &email.received_at)
+                    .maybe_upsert_confirmed_service(event_id, ext_key, issuer, email)
                     .await?;
                 Ok((
                     format!("請求確定登録: {issuer}（¥{}）", format_yen(amt)),
@@ -1113,7 +1113,7 @@ impl Orchestrator {
             Err(err) => {
                 self.store().mark_action_failed(aid, &err)?;
                 let _ = self
-                    .maybe_upsert_confirmed_service(event_id, ext_key, issuer, &email.received_at)
+                    .maybe_upsert_confirmed_service(event_id, ext_key, issuer, email)
                     .await?;
                 Ok((format!("請求確定登録失敗: {issuer}"), true))
             }
@@ -1149,7 +1149,7 @@ impl Orchestrator {
                 .flag_stale_account_with_kind(key, "stale_balance", summary)?;
             let (_, _, rem_failed) = self.maybe_issue_sync_reminder_for_event(event_id).await?;
             let svc_failed = self
-                .maybe_upsert_confirmed_service(event_id, ext_key, bank_name, &email.received_at)
+                .maybe_upsert_confirmed_service(event_id, ext_key, bank_name, email)
                 .await?;
             return Ok((
                 format!("銀行変動検知（金額伏せ字・stale_balance 記録）: {key}"),
@@ -1218,7 +1218,7 @@ impl Orchestrator {
             }
         };
         let svc_failed = self
-            .maybe_upsert_confirmed_service(event_id, ext_key, bank_name, &email.received_at)
+            .maybe_upsert_confirmed_service(event_id, ext_key, bank_name, email)
             .await?;
         Ok((msg, tx_failed || svc_failed))
     }
@@ -1279,13 +1279,8 @@ impl Orchestrator {
                 self.store()
                     .mark_action_succeeded(aid, Some(symbol), Some(&resp))?;
                 let svc_failed = if let Some(broker) = broker_hint.as_deref() {
-                    self.maybe_upsert_confirmed_service(
-                        event_id,
-                        ext_key,
-                        broker,
-                        &email.received_at,
-                    )
-                    .await?
+                    self.maybe_upsert_confirmed_service(event_id, ext_key, broker, email)
+                        .await?
                 } else {
                     false
                 };
@@ -1298,12 +1293,7 @@ impl Orchestrator {
                 self.store().mark_action_failed(aid, &err)?;
                 if let Some(broker) = broker_hint.as_deref() {
                     let _ = self
-                        .maybe_upsert_confirmed_service(
-                            event_id,
-                            ext_key,
-                            broker,
-                            &email.received_at,
-                        )
+                        .maybe_upsert_confirmed_service(event_id, ext_key, broker, email)
                         .await?;
                 }
                 Ok((format!("証券約定反映失敗: {symbol}"), true))
@@ -1392,18 +1382,23 @@ impl Orchestrator {
         event_id: i64,
         ext_key: &str,
         service_name: &str,
-        received_at: &str,
+        email: &ParsedEmail,
     ) -> Result<bool, Error> {
         let trimmed = service_name.trim();
         if trimmed.is_empty() || matches!(trimmed, "請求元" | "銀行") {
             return Ok(false);
         }
+        let website_url = crate::gmail_service_audit::extract_root_domain(&email.from_domain)
+            .filter(|root| {
+                !crate::gmail_service_audit::is_excluded_domain(&email.from_domain, root)
+            })
+            .map(|root| format!("https://{root}"));
         self.upsert_service_for_email(
             event_id,
             &format!("service:upsert:{ext_key}"),
             trimmed,
-            None,
-            received_at,
+            website_url.as_deref(),
+            &email.received_at,
         )
         .await
     }

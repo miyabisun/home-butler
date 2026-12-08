@@ -274,45 +274,91 @@ fn parse_email_date(raw: &str) -> Option<String> {
     None
 }
 
+/// Parses one RFC 2047 encoded-word starting at the beginning of `s` (after `=?`).
+/// Returns `(charset, decoded_bytes, remaining_slice)` when valid.
+fn parse_encoded_word(after_start: &str) -> Option<(&str, Vec<u8>, &str)> {
+    let q1 = after_start.find('?')?;
+    let charset = &after_start[..q1];
+    if charset.is_empty()
+        || charset
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+    let after_charset = &after_start[q1 + 1..];
+    let q2 = after_charset.find('?')?;
+    let enc = &after_charset[..q2];
+    if enc.len() != 1 {
+        return None;
+    }
+    let payload_and_rest = &after_charset[q2 + 1..];
+    // Search for `?=` strictly inside the payload so `?Q?=` (Q-encoded payload starting
+    // with `=XX`) is never misread as the closing delimiter.
+    let end = payload_and_rest.find("?=")?;
+    let payload = &payload_and_rest[..end];
+    if payload
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+    let decoded_bytes = match enc.to_ascii_uppercase().as_str() {
+        "B" => base64::engine::general_purpose::STANDARD
+            .decode(payload.as_bytes())
+            .ok()?,
+        "Q" => decode_q_encoding(payload),
+        _ => return None,
+    };
+    Some((charset, decoded_bytes, &payload_and_rest[end + 2..]))
+}
+
 /// Decodes RFC 2047 encoded-words (`=?charset?B?...?=` and `=?charset?Q?...?=`).
 #[must_use]
 pub fn decode_rfc2047(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
+    let mut pending_charset: Option<String> = None;
+    let mut pending_bytes: Vec<u8> = Vec::new();
+
+    let flush_pending =
+        |out: &mut String, pending_charset: &mut Option<String>, pending_bytes: &mut Vec<u8>| {
+            if let Some(charset) = pending_charset.take() {
+                out.push_str(&decode_charset(pending_bytes, Some(&charset)));
+                pending_bytes.clear();
+            }
+        };
 
     while let Some(start) = rest.find("=?") {
         let prefix = &rest[..start];
-        // RFC 2047 ignores whitespace solely between adjacent encoded-words.
-        if out.is_empty() || !prefix.trim().is_empty() {
-            out.push_str(prefix);
-        }
         let after_start = &rest[start + 2..];
-        let Some(end) = after_start.find("?=") else {
-            out.push_str(&rest[start..]);
-            return out;
-        };
-        let token = &after_start[..end];
-        let mut parts = token.splitn(3, '?');
-        if let (Some(charset), Some(enc), Some(payload)) =
-            (parts.next(), parts.next(), parts.next())
-        {
-            let decoded_bytes = match enc.to_ascii_uppercase().as_str() {
-                "B" => base64::engine::general_purpose::STANDARD
-                    .decode(payload.as_bytes())
-                    .ok(),
-                "Q" => Some(decode_q_encoding(payload)),
-                _ => None,
-            };
-            if let Some(bytes) = decoded_bytes {
-                out.push_str(&decode_charset(&bytes, Some(charset)));
+        if let Some((charset, bytes, next_rest)) = parse_encoded_word(after_start) {
+            let between_adjacent = pending_charset.is_some() && prefix.trim().is_empty();
+            if between_adjacent {
+                if pending_charset
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(charset))
+                {
+                    pending_bytes.extend_from_slice(&bytes);
+                } else {
+                    flush_pending(&mut out, &mut pending_charset, &mut pending_bytes);
+                    pending_charset = Some(charset.to_owned());
+                    pending_bytes = bytes;
+                }
             } else {
-                out.push_str(&rest[start..start + 2 + end + 2]);
+                flush_pending(&mut out, &mut pending_charset, &mut pending_bytes);
+                out.push_str(prefix);
+                pending_charset = Some(charset.to_owned());
+                pending_bytes = bytes;
             }
+            rest = next_rest;
         } else {
-            out.push_str(&rest[start..start + 2 + end + 2]);
+            flush_pending(&mut out, &mut pending_charset, &mut pending_bytes);
+            out.push_str(&rest[..start + 2]);
+            rest = after_start;
         }
-        rest = &after_start[end + 2..];
     }
+    flush_pending(&mut out, &mut pending_charset, &mut pending_bytes);
     out.push_str(rest);
     out
 }
@@ -625,5 +671,28 @@ mod tests {
         assert_eq!(parsed.attachments.len(), 1, "one PDF attachment extracted");
         assert_eq!(parsed.attachments[0].filename, "invoice.pdf");
         assert_eq!(parsed.attachments[0].bytes, b"%PDF-1.7\nhello");
+    }
+
+    #[test]
+    fn decodes_rfc2047_q_encoding_starting_with_hex_escape_and_adjacent_words() {
+        let onamae = "=?ISO-2022-JP?Q?=22=1B=24B=24*L=3EA0=1B=28B=2Ecom=22?=";
+        assert_eq!(decode_rfc2047(onamae), "\"お名前.com\"");
+
+        let renet = "=?utf-8?q?=E3=83=AA=E3=83=8D=E3=83=83=E3=83=88=E3=82=B8=E3=83=A3=E3=83=91?= =?utf-8?q?=E3=83=B3?=";
+        assert_eq!(decode_rfc2047(renet), "リネットジャパン");
+
+        // Adjacent encoded-words splitting a multi-byte UTF-8 character across words.
+        let split_utf8 = "=?utf-8?q?=E3=81?= =?utf-8?q?=82?=";
+        assert_eq!(decode_rfc2047(split_utf8), "あ");
+
+        let raw = format!(
+            "From: {onamae} <info@onamae.com>\r\n\
+             Subject: =?utf-8?q?=E3=81=94=E7=99=BB=E9=8C=B2=E5=AE=8C=E4=BA=86?=\r\n\
+             Date: Sun, 10 May 2026 09:00:00 +0900\r\n\r\n"
+        );
+        let hdrs = parse_email_headers(raw.as_bytes(), "INBOX", 1, 1, OffsetDateTime::UNIX_EPOCH);
+        assert_eq!(hdrs.from_display_name.as_deref(), Some("お名前.com"));
+        assert_eq!(hdrs.from_domain, "onamae.com");
+        assert_eq!(hdrs.subject, "ご登録完了");
     }
 }

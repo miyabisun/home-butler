@@ -367,10 +367,21 @@ fn classify_service_registration(
     if !is_service_registration_text(&email.subject, combined) {
         return None;
     }
+    let root_domain = crate::gmail_service_audit::extract_root_domain(&email.from_domain);
+    if let Some(root) = root_domain.as_deref()
+        && crate::gmail_service_audit::is_excluded_domain(&email.from_domain, root)
+    {
+        return None;
+    }
     let service_name = infer_service_name(email)?;
     let website_url = extract_safe_url(&email.body_text)
         .as_deref()
-        .and_then(normalize_service_origin);
+        .and_then(normalize_service_origin)
+        .or_else(|| {
+            root_domain
+                .as_deref()
+                .and_then(|root| normalize_service_origin(&format!("https://{root}")))
+        });
     Some(EmailClassification::ServiceRegistration {
         service_name,
         website_url,
@@ -513,14 +524,30 @@ fn validate_other_classification(
             service_name,
             website_url,
         } => {
+            let root_domain = crate::gmail_service_audit::extract_root_domain(&email.from_domain);
+            if let Some(root) = root_domain.as_deref()
+                && crate::gmail_service_audit::is_excluded_domain(&email.from_domain, root)
+            {
+                return EmailClassification::Ignore {
+                    reason: "excluded_sender_domain".to_owned(),
+                };
+            }
             let Some(clean_name) = sanitize_service_name(&service_name) else {
                 return EmailClassification::Ignore {
                     reason: "invalid_service_registration".to_owned(),
                 };
             };
+            let normalized_url = website_url
+                .as_deref()
+                .and_then(normalize_service_origin)
+                .or_else(|| {
+                    root_domain
+                        .as_deref()
+                        .and_then(|root| normalize_service_origin(&format!("https://{root}")))
+                });
             EmailClassification::ServiceRegistration {
                 service_name: clean_name,
-                website_url: website_url.as_deref().and_then(normalize_service_origin),
+                website_url: normalized_url,
             }
         }
         other => other,
@@ -1060,15 +1087,16 @@ fn infer_service_name(email: &ParsedEmail) -> Option<String> {
     if let Some(known) = infer_known_domain_service_name(domain, &email.from_raw) {
         return Some(known);
     }
-    if let Some((display, _)) = email.from_raw.split_once('<') {
-        let cleaned = display.trim().trim_matches('"').trim_matches('\'').trim();
-        if !cleaned.is_empty() && !cleaned.contains('@') {
-            return sanitize_service_name(cleaned);
-        }
+    if let Some(display) = crate::email_parse::extract_display_name(&email.from_raw)
+        && let Some(name) = crate::gmail_service_audit::clean_display_name(&display)
+    {
+        return Some(name);
     }
-    if let Some(after) = email.subject.strip_prefix('【')
-        && let Some((bracketed, _)) = after.split_once('】')
-        && let Some(name) = sanitize_service_name(bracketed)
+    if let Some(name) = crate::gmail_service_audit::extract_bracketed_subject_name(&email.subject) {
+        return Some(name);
+    }
+    if let Some(root) = crate::gmail_service_audit::extract_root_domain(domain)
+        && let Some(name) = sanitize_service_name(&root)
     {
         return Some(name);
     }
@@ -1487,8 +1515,14 @@ fn infer_bank_name(domain: &str, from_raw: &str) -> String {
         "三井住友銀行".to_owned()
     } else if domain_matches(domain, &["bk.mufg.jp"]) {
         "三菱UFJ銀行".to_owned()
+    } else if domain_matches(domain, &["mizuhobank.co.jp"]) {
+        "みずほ銀行".to_owned()
+    } else if domain_matches(domain, &["sonybank.jp"]) {
+        "ソニー銀行".to_owned()
+    } else if domain_matches(domain, &["paypay-bank.co.jp"]) {
+        "PayPay銀行".to_owned()
     } else {
-        clean_title(from_raw, domain)
+        fallback_sender_label(from_raw, domain)
     }
 }
 
@@ -1499,17 +1533,48 @@ fn infer_issuer_name(domain: &str, from_raw: &str) -> String {
         "楽天カード".to_owned()
     } else if domain_matches(domain, &["jcb.co.jp"]) {
         "JCBカード".to_owned()
+    } else if domain_matches(domain, &["eposcard.co.jp"]) {
+        "エポスカード".to_owned()
+    } else if domain_matches(domain, &["americanexpress.com", "aexp.com"]) {
+        "American Express".to_owned()
+    } else if domain_matches(domain, &["saisoncard.co.jp"]) {
+        "セゾンカード".to_owned()
+    } else if domain_matches(domain, &["d-card.jp"]) {
+        "dカード".to_owned()
     } else if domain_matches(domain, &["sbisec.co.jp"]) {
         "SBI証券".to_owned()
     } else if domain_matches(domain, &["rakuten-sec.co.jp"]) {
         "楽天証券".to_owned()
+    } else if domain_matches(domain, &["monex.co.jp"]) {
+        "マネックス証券".to_owned()
+    } else if domain_matches(domain, &["kabu.com"]) {
+        "三菱UFJ eスマート証券".to_owned()
     } else if domain_matches(domain, &["tepco.co.jp"]) {
         "東京電力".to_owned()
     } else if domain_matches(domain, &["tokyo-gas.co.jp"]) {
         "東京ガス".to_owned()
+    } else if domain_matches(domain, &["kepco.co.jp"]) {
+        "関西電力".to_owned()
+    } else if domain_matches(domain, &["ntt.com"]) {
+        "NTTコミュニケーションズ".to_owned()
+    } else if domain_matches(domain, &["docomo.ne.jp"]) {
+        "NTTドコモ".to_owned()
+    } else if domain_matches(domain, &["kddi.com"]) {
+        "KDDI".to_owned()
+    } else if domain_matches(domain, &["softbank.jp"]) {
+        "ソフトバンク".to_owned()
     } else {
-        clean_title(from_raw, domain)
+        fallback_sender_label(from_raw, domain)
     }
+}
+
+fn fallback_sender_label(from_raw: &str, domain: &str) -> String {
+    if let Some(display) = crate::email_parse::extract_display_name(from_raw)
+        && let Some(clean) = sanitize_service_name(&display)
+    {
+        return clean;
+    }
+    clean_title(domain, domain)
 }
 
 fn infer_ec_store_name(domain: &str) -> String {
@@ -1757,5 +1822,97 @@ mod tests {
             &email,
         );
         assert!(matches!(blank, EmailClassification::Ignore { .. }));
+    }
+
+    #[test]
+    fn infer_known_domain_service_name_never_leaks_email_angle_brackets() {
+        assert_eq!(
+            infer_known_domain_service_name(
+                "mm.mizuhobank.co.jp",
+                "みずほ銀行 <mailnews@mm.mizuhobank.co.jp>"
+            )
+            .as_deref(),
+            Some("みずほ銀行")
+        );
+        assert_eq!(
+            infer_known_domain_service_name(
+                "mail.saisoncard.co.jp",
+                "セゾンカード <nabd@mail.saisoncard.co.jp>"
+            )
+            .as_deref(),
+            Some("セゾンカード")
+        );
+        assert_eq!(
+            infer_known_domain_service_name(
+                "info.kabu.com",
+                "auカブコム証券 <info-send-only@info.kabu.com>"
+            )
+            .as_deref(),
+            Some("三菱UFJ eスマート証券")
+        );
+        assert_eq!(
+            infer_known_domain_service_name(
+                "shop.ntt.com",
+                "NTTコミュニケーションズ <billing@shop.ntt.com>"
+            )
+            .as_deref(),
+            Some("NTTコミュニケーションズ")
+        );
+
+        // Fallback to sender root domain when body has no URL.
+        let mut reg_no_url = make_email(
+            "notify.example-cloud.jp",
+            "会員登録完了のお知らせ",
+            "ご登録ありがとうございます。",
+        );
+        reg_no_url.from_raw = "Example Cloud <noreply@notify.example-cloud.jp>".to_owned();
+        assert_eq!(
+            classify_deterministic(&reg_no_url),
+            Some(EmailClassification::ServiceRegistration {
+                service_name: "Example Cloud".to_owned(),
+                website_url: Some("https://example-cloud.jp".to_owned()),
+            })
+        );
+
+        // Realtime path cleans garbage display names and falls back to root domain.
+        let mut reg_garbage = make_email(
+            "mail.open-circuit.ne.jp",
+            "【重要】会員登録完了のお知らせ",
+            "ご登録ありがとうございます。",
+        );
+        reg_garbage.from_raw = "自動発信メール <noreply@mail.open-circuit.ne.jp>".to_owned();
+        assert_eq!(
+            classify_deterministic(&reg_garbage),
+            Some(EmailClassification::ServiceRegistration {
+                service_name: "open-circuit.ne.jp".to_owned(),
+                website_url: Some("https://open-circuit.ne.jp".to_owned()),
+            })
+        );
+
+        // LLM ServiceRegistration from payment relay must be ignored; normal domain fills URL.
+        let stripe_email = make_email("stripe.com", "Receipt", "Thanks");
+        assert!(matches!(
+            validate_classification(
+                EmailClassification::ServiceRegistration {
+                    service_name: "Grok xAI".to_owned(),
+                    website_url: None,
+                },
+                &stripe_email,
+            ),
+            EmailClassification::Ignore { .. }
+        ));
+        assert_eq!(
+            validate_classification(
+                EmailClassification::ServiceRegistration {
+                    service_name: "Acme Cloud".to_owned(),
+                    website_url: None,
+                },
+                &reg_no_url,
+            ),
+            EmailClassification::ServiceRegistration {
+                service_name: "Acme Cloud".to_owned(),
+                website_url: Some("https://example-cloud.jp".to_owned()),
+            }
+        );
     }
 }

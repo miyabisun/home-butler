@@ -105,6 +105,17 @@ const MAILING_LIST_DOMAINS: &[&str] = &[
     "groups.io",
 ];
 
+/// Payment processors and order-tracking relays that send receipts on behalf of
+/// third-party merchants rather than representing an independent contracted service.
+const PAYMENT_AND_TRACKING_RELAY_DOMAINS: &[&str] = &[
+    "stripe.com",
+    "paddle.com",
+    "gmo-ps.com",
+    "acctrans-reg.jp",
+    "splitit.com",
+    "shop.app",
+];
+
 /// Extracts the canonical registrable root domain from a sender domain (e.g.
 /// `mail.billing.example.co.jp` -> `example.co.jp`, `notify.netflix.com` -> `netflix.com`).
 #[must_use]
@@ -147,20 +158,28 @@ pub fn extract_root_domain(domain: &str) -> Option<String> {
     Some(last_two)
 }
 
+/// Returns true if a sender domain belongs to an excluded personal, ESP, mailing-list,
+/// or payment/tracking relay host.
+#[must_use]
+pub fn is_excluded_domain(from_domain: &str, root_domain: &str) -> bool {
+    domain_matches(from_domain, PERSONAL_EMAIL_DOMAINS)
+        || domain_matches(root_domain, PERSONAL_EMAIL_DOMAINS)
+        || domain_matches(from_domain, AD_AND_ESP_RELAY_DOMAINS)
+        || domain_matches(root_domain, AD_AND_ESP_RELAY_DOMAINS)
+        || domain_matches(from_domain, MAILING_LIST_DOMAINS)
+        || domain_matches(root_domain, MAILING_LIST_DOMAINS)
+        || domain_matches(from_domain, PAYMENT_AND_TRACKING_RELAY_DOMAINS)
+        || domain_matches(root_domain, PAYMENT_AND_TRACKING_RELAY_DOMAINS)
+}
+
 /// Returns true if the sender belongs to a personal webmail provider, ad/ESP relay,
-/// or mailing-list host that must be excluded from service inventory.
+/// payment/tracking relay, or mailing-list host that must be excluded from service inventory.
 #[must_use]
 pub fn is_excluded_sender(headers: &ParsedEmailHeaders, root_domain: &str) -> bool {
     if headers.has_list_id {
         return true;
     }
-    if domain_matches(&headers.from_domain, PERSONAL_EMAIL_DOMAINS)
-        || domain_matches(root_domain, PERSONAL_EMAIL_DOMAINS)
-        || domain_matches(&headers.from_domain, AD_AND_ESP_RELAY_DOMAINS)
-        || domain_matches(root_domain, AD_AND_ESP_RELAY_DOMAINS)
-        || domain_matches(&headers.from_domain, MAILING_LIST_DOMAINS)
-        || domain_matches(root_domain, MAILING_LIST_DOMAINS)
-    {
+    if is_excluded_domain(&headers.from_domain, root_domain) {
         return true;
     }
     // Personal mobile carrier addresses on docomo.ne.jp unless sent from an institutional prefix/subdomain.
@@ -379,15 +398,24 @@ fn derive_service_name_from_headers(
     sanitize_service_name(root_domain)
 }
 
-fn clean_display_name(raw: &str) -> Option<String> {
+pub(crate) fn clean_display_name(raw: &str) -> Option<String> {
     let mut name = sanitize_service_name(raw)?;
     let strip_suffixes = [
+        "【No Reply】",
+        "【配信専用】",
+        "【送信専用】",
+        "＜お知らせ＞",
+        "（確認メール）",
+        "（料金）",
         "カスタマーサポート",
         "サポートセンター",
+        "運営事務局",
         "事務局",
+        "運営",
         "サポート",
         "お知らせ",
         "配信専用",
+        "送信専用",
         "Customer Support",
         "Support",
         "Billing",
@@ -398,15 +426,47 @@ fn clean_display_name(raw: &str) -> Option<String> {
         "NoReply",
         "Team",
     ];
-    for suffix in strip_suffixes {
-        if let Some(prefix) = name.strip_suffix(suffix) {
-            let trimmed = prefix.trim_end_matches([' ', '　', '-', '・', '/', '：', ':']);
-            if !trimmed.is_empty() {
-                name = trimmed.to_owned();
+    loop {
+        if let Some(inner) = name.strip_prefix('【').and_then(|s| s.strip_suffix('】'))
+            && !inner.contains(['【', '】'])
+        {
+            let trimmed = inner.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            name = trimmed.to_owned();
+        }
+        if is_generic_display_name(&name) {
+            return None;
+        }
+        let mut changed = false;
+        for suffix in strip_suffixes {
+            if let Some(prefix) = name.strip_suffix(suffix) {
+                let trimmed = prefix.trim_end_matches([' ', '　', '-', '・', '/', '：', ':']);
+                if trimmed.is_empty() {
+                    return None;
+                }
+                if trimmed.len() != name.len() {
+                    name = trimmed.to_owned();
+                    changed = true;
+                }
             }
         }
+        if !changed {
+            break;
+        }
     }
+    if is_generic_display_name(&name) {
+        return None;
+    }
+    sanitize_service_name(&name)
+}
+
+fn is_generic_display_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
+    if name.ends_with("からの") {
+        return true;
+    }
     let generic_only = [
         "noreply",
         "no-reply",
@@ -420,19 +480,30 @@ fn clean_display_name(raw: &str) -> Option<String> {
         "mail",
         "service",
         "customer support",
+        "customer services",
+        "customer service",
+        "isp",
+        "web_rac_asp",
         "お知らせ",
         "事務局",
         "サポート",
         "配信専用",
+        "送信専用",
         "自動送信",
+        "自動発信",
+        "自動発信メール",
+        "自動配信",
+        "要支払",
+        "ご注文確認",
+        "注文確認",
+        "ユーザ管理システム",
+        "ユーザー管理システム",
+        "idサービス",
     ];
-    if generic_only.contains(&lower.as_str()) {
-        return None;
-    }
-    sanitize_service_name(&name)
+    generic_only.contains(&lower.as_str())
 }
 
-fn extract_bracketed_subject_name(subject: &str) -> Option<String> {
+pub(crate) fn extract_bracketed_subject_name(subject: &str) -> Option<String> {
     let trimmed = subject.trim();
     let candidate = if let Some(after) = trimmed.strip_prefix('【') {
         after.split_once('】').map(|(inner, _)| inner)
@@ -443,10 +514,20 @@ fn extract_bracketed_subject_name(subject: &str) -> Option<String> {
     }?;
     let cleaned = sanitize_service_name(candidate)?;
     let lower = cleaned.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "重要" | "お知らせ" | "確認" | "通知" | "案内" | "緊急" | "notice" | "important" | "alert"
-    ) {
+    if is_generic_display_name(&cleaned)
+        || matches!(
+            lower.as_str(),
+            "重要"
+                | "お知らせ"
+                | "確認"
+                | "通知"
+                | "案内"
+                | "緊急"
+                | "notice"
+                | "important"
+                | "alert"
+        )
+    {
         return None;
     }
     Some(cleaned)
@@ -593,5 +674,87 @@ mod tests {
         );
         promo.has_list_unsubscribe = true;
         assert!(extract_service_candidate_from_headers(&promo).is_none());
+    }
+
+    #[test]
+    fn parses_q_encoded_from_and_filters_garbage_names_and_payment_relays() {
+        let onamae_raw = b"From: =?ISO-2022-JP?Q?=22=1B=24B=24*L=3EA0=1B=28B=2Ecom=22?= <info@onamae.com>\r\nSubject: =?utf-8?q?=E3=81=94=E7=99=BB=E9=8C=B2=E5=AE=8C=E4=BA=86?=\r\nDate: Sun, 10 May 2026 09:00:00 +0900\r\n\r\n";
+        let hdrs = crate::email_parse::parse_email_headers(
+            onamae_raw,
+            "INBOX",
+            1,
+            1,
+            time::OffsetDateTime::UNIX_EPOCH,
+        );
+        let cand = extract_service_candidate_from_headers(&hdrs).expect("onamae candidate");
+        assert_eq!(cand.service_name, "お名前.com");
+        assert_eq!(cand.website_url, "https://onamae.com");
+
+        for (relay_domain, display) in [
+            ("stripe.com", "Grok xAI"),
+            ("paddle.com", "Symless (via Paddle.com)"),
+            ("gmo-ps.com", "GMO Payment"),
+            ("acctrans-reg.jp", "Web_RAC_ASP"),
+            ("splitit.com", "Splitit"),
+            ("shop.app", "Shop"),
+        ] {
+            let h = mk_headers(
+                &format!("{display} <billing@{relay_domain}>"),
+                &format!("billing@{relay_domain}"),
+                relay_domain,
+                "Your receipt",
+            );
+            assert!(
+                extract_service_candidate_from_headers(&h).is_none(),
+                "payment/tracking relay must be excluded: {relay_domain}"
+            );
+        }
+
+        for (garbage_name, domain) in [
+            ("自動発信メール", "skit-net.com"),
+            ("要支払", "open-circuit.ne.jp"),
+            ("ご注文確認", "txshop.jp"),
+            ("ユーザ管理システム", "scan24hr.com"),
+            ("IDサービス", "i2i.jp"),
+            ("Customer Services", "lenovo.com"),
+            ("Customer Support", "lenovo.com"),
+            ("運営事務局", "example.jp"),
+            ("カスタマーサポート", "example.jp"),
+            ("サポートセンター", "example.jp"),
+            ("Pontaからの", "recruit.co.jp"),
+        ] {
+            let h = mk_headers(
+                &format!("{garbage_name} <noreply@{domain}>"),
+                &format!("noreply@{domain}"),
+                domain,
+                "ご注文確認のお知らせ",
+            );
+            let c = extract_service_candidate_from_headers(&h).expect("fallback to root domain");
+            assert_eq!(
+                c.service_name, domain,
+                "garbage display name must fall back to root domain: {garbage_name}"
+            );
+        }
+
+        for (noisy, expected, domain) in [
+            ("【ハピタス】", "ハピタス", "hapitas.jp"),
+            ("【ハピタス】お知らせ【配信専用】", "ハピタス", "hapitas.jp"),
+            ("ローソン銀行＜お知らせ＞", "ローソン銀行", "lawsonbank.jp"),
+            (
+                "さくらインターネット（料金）",
+                "さくらインターネット",
+                "sakura.ad.jp",
+            ),
+            ("Kaago運営事務局【No Reply】", "Kaago", "kaago.com"),
+        ] {
+            let h = mk_headers(
+                &format!("{noisy} <noreply@{domain}>"),
+                &format!("noreply@{domain}"),
+                domain,
+                "ご登録完了のお知らせ",
+            );
+            let c = extract_service_candidate_from_headers(&h).expect("cleaned service name");
+            assert_eq!(c.service_name, expected, "cleaned from {noisy}");
+        }
     }
 }

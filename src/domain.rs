@@ -727,6 +727,7 @@ pub fn normalize_service_origin(raw: &str) -> Option<String> {
 }
 
 /// Sanitizes a service name for `service-ledger` (single-line, trimmed, max 200 chars).
+/// Rejects undecoded RFC 2047 MIME words and raw `Name <email@host>` header strings.
 #[must_use]
 pub fn sanitize_service_name(raw: &str) -> Option<String> {
     let cleaned: String = raw
@@ -734,12 +735,35 @@ pub fn sanitize_service_name(raw: &str) -> Option<String> {
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() || looks_like_malformed_service_name(&collapsed) {
+        return None;
+    }
     let trimmed: String = collapsed.trim().chars().take(200).collect();
     let trimmed = trimmed.trim();
     if trimmed.is_empty() {
         return None;
     }
     Some(trimmed.to_owned())
+}
+
+fn looks_like_malformed_service_name(name: &str) -> bool {
+    if let Some(start) = name.find("=?")
+        && name[start + 2..].contains("?=")
+    {
+        return true;
+    }
+    let mut rest = name;
+    while let Some((_, after_lt)) = rest.split_once('<') {
+        if let Some((inside, after_gt)) = after_lt.split_once('>') {
+            if inside.contains('@') {
+                return true;
+            }
+            rest = after_gt;
+        } else {
+            break;
+        }
+    }
+    false
 }
 
 /// Derives a service name from a `shoebox` document (`issuer` first, then `display_name`).
@@ -1754,6 +1778,29 @@ mod tests {
                 "unsafe URL must be rejected: {unsafe_url}"
             );
         }
+    }
+
+    #[test]
+    fn sanitize_service_name_rejects_raw_mime_and_email_angle_brackets() {
+        let over_200_mime = format!("=?utf-8?q?{}?=", "=E3".repeat(80));
+        for bad in [
+            "=?ISO-2022-JP?Q?=22=1B=24B=24*L=3EA0=1B=28B=2Ecom=22?=",
+            "=?utf-8?q?=E3=83=AA=E3=83=8D?=",
+            over_200_mime.as_str(),
+            "みずほ銀行 <mailnews@mm.mizuhobank.co.jp>",
+            "<重要> みずほ銀行 <mailnews@mm.mizuhobank.co.jp>",
+            "<info@example.com>",
+        ] {
+            assert_eq!(
+                sanitize_service_name(bad),
+                None,
+                "malformed service name must be rejected: {bad}"
+            );
+        }
+        assert_eq!(
+            sanitize_service_name("お名前.com").as_deref(),
+            Some("お名前.com")
+        );
     }
 
     #[test]

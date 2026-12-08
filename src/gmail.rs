@@ -113,13 +113,7 @@ impl GmailFetcher for ImapGmailFetcher {
                 .map_err(|e| format!("IMAP connect to {addr} failed: {e}"))?;
 
             if self.use_tls {
-                let mut roots = RootCertStore::empty();
-                let _ = roots.add_parsable_certificates(
-                    webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned(),
-                );
-                let tls_cfg = ClientConfig::builder()
-                    .with_root_certificates(roots)
-                    .with_no_client_auth();
+                let tls_cfg = build_tls_client_config()?;
                 let connector = TlsConnector::from(Arc::new(tls_cfg));
                 let server_name = ServerName::try_from(host.clone())
                     .map_err(|_| format!("invalid IMAP TLS hostname: {host}"))?;
@@ -211,7 +205,8 @@ where
     }
 
     let uidvalidity = parse_uidvalidity(&select_lines).unwrap_or(1);
-    let search_from = if last_uidvalidity == Some(uidvalidity) {
+    let has_valid_cursor = last_uidvalidity == Some(uidvalidity) && last_uid > 0;
+    let search_from = if has_valid_cursor {
         last_uid.saturating_add(1).max(1)
     } else {
         1
@@ -230,7 +225,12 @@ where
     uids.sort_unstable();
     uids.dedup();
     if uids.len() > MAX_MESSAGES_PER_SYNC {
-        uids.truncate(MAX_MESSAGES_PER_SYNC);
+        if has_valid_cursor {
+            uids.truncate(MAX_MESSAGES_PER_SYNC);
+        } else {
+            let skip = uids.len() - MAX_MESSAGES_PER_SYNC;
+            uids.drain(..skip);
+        }
     }
 
     // 5. UID FETCH each message
@@ -256,6 +256,20 @@ where
         uidvalidity,
         messages,
     })
+}
+
+fn build_tls_client_config() -> Result<ClientConfig, String> {
+    let mut roots = RootCertStore::empty();
+    let _ =
+        roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
+    let cfg = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| format!("IMAP TLS protocol config failed: {e}"))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(cfg)
 }
 
 fn quote_imap(val: &str) -> String {
@@ -484,6 +498,117 @@ mod tests {
             "UID 10 must be skipped, only UID 11 fetched"
         );
         assert_eq!(res.messages[0].uid, 11);
+        server_task.await.expect("server join");
+    }
+
+    #[test]
+    fn tls_client_config_builds_without_process_default_provider() {
+        let cfg = build_tls_client_config();
+        assert!(
+            cfg.is_ok(),
+            "TLS client config must build without panicking when multiple rustls crypto features are unified"
+        );
+    }
+
+    fn spawn_sixty_uid_mock_imap(listener: TcpListener) -> tokio::task::JoinHandle<()> {
+        let all_uids: String = (1..=60)
+            .map(|u| u.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let (socket, _) = listener.accept().await.expect("accept");
+                let mut reader = BufReader::new(socket);
+                reader
+                    .get_mut()
+                    .write_all(b"* OK mock IMAP ready\r\n")
+                    .await
+                    .expect("greet");
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.expect("read") == 0 {
+                        break;
+                    }
+                    let tag = line.split_whitespace().next().unwrap_or("A000");
+                    if line.contains(" LOGIN ") {
+                        write_cmd(&mut reader, &format!("{tag} OK LOGIN completed\r\n"))
+                            .await
+                            .expect("login ok");
+                    } else if line.contains(" EXAMINE ") {
+                        write_cmd(
+                            &mut reader,
+                            &format!(
+                                "* OK [UIDVALIDITY 777]\r\n{tag} OK [READ-ONLY] EXAMINE completed\r\n"
+                            ),
+                        )
+                        .await
+                        .expect("examine ok");
+                    } else if line.contains(" UID SEARCH ") {
+                        write_cmd(
+                            &mut reader,
+                            &format!("* SEARCH {all_uids}\r\n{tag} OK SEARCH completed\r\n"),
+                        )
+                        .await
+                        .expect("search ok");
+                    } else if line.contains(" UID FETCH ") {
+                        let uid: u32 = line
+                            .split_whitespace()
+                            .nth(3)
+                            .and_then(|s| s.parse().ok())
+                            .expect("uid token");
+                        let body = format!(
+                            "From: noreply@example.com\r\nSubject: Msg {uid}\r\nMessage-ID: <m{uid}@example.com>\r\n\r\nbody"
+                        );
+                        let resp = format!(
+                            "* 1 FETCH (UID {uid} RFC822 {{{}}}\r\n{body})\r\n{tag} OK FETCH completed\r\n",
+                            body.len()
+                        );
+                        write_cmd(&mut reader, &resp).await.expect("fetch ok");
+                    } else if line.contains(" LOGOUT") {
+                        write_cmd(&mut reader, &format!("* BYE\r\n{tag} OK LOGOUT\r\n"))
+                            .await
+                            .expect("logout");
+                        break;
+                    }
+                }
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn initial_sync_without_cursor_fetches_latest_tail_while_cursor_fetches_next_window() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_task = spawn_sixty_uid_mock_imap(listener);
+
+        let fetcher = ImapGmailFetcher::new_plain(
+            addr.to_string(),
+            "user@gmail.com".to_owned(),
+            "secret-app-pw".to_owned(),
+        );
+
+        let initial = fetcher
+            .fetch_since("INBOX", None, 0)
+            .await
+            .expect("initial fetch");
+        let initial_uids: Vec<u32> = initial.messages.iter().map(|m| m.uid).collect();
+        assert_eq!(
+            initial_uids,
+            (11..=60).collect::<Vec<u32>>(),
+            "initial sync without cursor must cap to newest 50 UIDs"
+        );
+
+        let incremental = fetcher
+            .fetch_since("INBOX", Some(777), 5)
+            .await
+            .expect("incremental fetch");
+        let inc_uids: Vec<u32> = incremental.messages.iter().map(|m| m.uid).collect();
+        assert_eq!(
+            inc_uids,
+            (6..=55).collect::<Vec<u32>>(),
+            "incremental sync with valid cursor must take oldest unseen window so no UIDs are skipped"
+        );
+
         server_task.await.expect("server join");
     }
 }

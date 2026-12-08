@@ -14,7 +14,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{domain::StaleAccount, error::Error};
 
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GmailCursor {
@@ -22,6 +22,31 @@ pub struct GmailCursor {
     pub uidvalidity: u32,
     pub last_uid: u32,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GmailServiceCursor {
+    pub mailbox: String,
+    pub uidvalidity: u32,
+    pub last_uid: u32,
+    pub completed: bool,
+    pub scanned_messages: usize,
+    pub registered: usize,
+    pub skipped_duplicate: usize,
+    pub failed: usize,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GmailServiceCursorUpdate<'a> {
+    pub mailbox: &'a str,
+    pub uidvalidity: u32,
+    pub last_uid: u32,
+    pub completed: bool,
+    pub scanned_messages: usize,
+    pub registered: usize,
+    pub skipped_duplicate: usize,
+    pub failed: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -576,6 +601,85 @@ impl Store {
         Ok(())
     }
 
+    /// Gets the saved IMAP header-audit cursor for a mailbox (independent from regular Gmail sync).
+    ///
+    /// # Errors
+    /// Returns a DB error on failure.
+    pub fn get_gmail_service_cursor(
+        &self,
+        mailbox: &str,
+    ) -> Result<Option<GmailServiceCursor>, Error> {
+        let conn = self.lock();
+        let row = conn
+            .query_row(
+                "SELECT mailbox, uidvalidity, last_uid, completed, scanned_messages,
+                        registered, skipped_duplicate, failed, updated_at
+                 FROM gmail_service_cursors WHERE mailbox = ?1",
+                params![mailbox],
+                |r| {
+                    let uv: i64 = r.get(1)?;
+                    let uid: i64 = r.get(2)?;
+                    let completed: i64 = r.get(3)?;
+                    let scanned: i64 = r.get(4)?;
+                    let registered: i64 = r.get(5)?;
+                    let skipped: i64 = r.get(6)?;
+                    let failed: i64 = r.get(7)?;
+                    Ok(GmailServiceCursor {
+                        mailbox: r.get(0)?,
+                        uidvalidity: u32::try_from(uv).unwrap_or(0),
+                        last_uid: u32::try_from(uid).unwrap_or(0),
+                        completed: completed != 0,
+                        scanned_messages: usize::try_from(scanned).unwrap_or(0),
+                        registered: usize::try_from(registered).unwrap_or(0),
+                        skipped_duplicate: usize::try_from(skipped).unwrap_or(0),
+                        failed: usize::try_from(failed).unwrap_or(0),
+                        updated_at: r.get(8)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Upserts the IMAP header-audit cursor for a mailbox.
+    ///
+    /// # Errors
+    /// Returns a DB error on failure.
+    pub fn set_gmail_service_cursor(
+        &self,
+        upd: &GmailServiceCursorUpdate<'_>,
+    ) -> Result<(), Error> {
+        let now = now_iso();
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO gmail_service_cursors (
+                mailbox, uidvalidity, last_uid, completed, scanned_messages,
+                registered, skipped_duplicate, failed, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(mailbox) DO UPDATE SET
+               uidvalidity = excluded.uidvalidity,
+               last_uid = excluded.last_uid,
+               completed = excluded.completed,
+               scanned_messages = excluded.scanned_messages,
+               registered = excluded.registered,
+               skipped_duplicate = excluded.skipped_duplicate,
+               failed = excluded.failed,
+               updated_at = excluded.updated_at",
+            params![
+                upd.mailbox,
+                i64::from(upd.uidvalidity),
+                i64::from(upd.last_uid),
+                i64::from(upd.completed),
+                i64::try_from(upd.scanned_messages).unwrap_or(i64::MAX),
+                i64::try_from(upd.registered).unwrap_or(i64::MAX),
+                i64::try_from(upd.skipped_duplicate).unwrap_or(i64::MAX),
+                i64::try_from(upd.failed).unwrap_or(i64::MAX),
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Returns true if a Gmail `Message-ID` has already been ingested.
     ///
     /// # Errors
@@ -707,100 +811,132 @@ fn migrate(conn: &Connection) -> Result<(), Error> {
         )));
     }
     if version < 1 {
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS ingest_events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                event_type TEXT NOT NULL,
-                source TEXT NOT NULL,
-                dedup_key TEXT,
-                summary TEXT NOT NULL,
-                payload_json TEXT NOT NULL,
-                status TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_ingest_events_status ON ingest_events(status);
-            CREATE INDEX IF NOT EXISTS idx_ingest_events_dedup ON ingest_events(dedup_key);
-
-            CREATE TABLE IF NOT EXISTS event_actions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                event_id INTEGER NOT NULL REFERENCES ingest_events(id) ON DELETE CASCADE,
-                action_key TEXT NOT NULL,
-                target_service TEXT NOT NULL,
-                action_type TEXT NOT NULL,
-                request_json TEXT NOT NULL,
-                status TEXT NOT NULL,
-                remote_id TEXT,
-                response_json TEXT,
-                error_message TEXT,
-                attempts INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                UNIQUE(event_id, action_key)
-            );
-            CREATE INDEX IF NOT EXISTS idx_event_actions_event_id ON event_actions(event_id);
-
-            CREATE TABLE IF NOT EXISTS sync_state (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS tracked_shortfalls (
-                shortfall_key TEXT PRIMARY KEY,
-                todo_id TEXT,
-                account_name TEXT NOT NULL,
-                amount_yen INTEGER NOT NULL,
-                deadline_at TEXT NOT NULL,
-                resolved_at TEXT,
-                updated_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS stale_accounts (
-                account_key TEXT PRIMARY KEY,
-                reason TEXT NOT NULL,
-                flagged_at TEXT NOT NULL,
-                cleared_at TEXT
-            );
-
-            PRAGMA user_version = 1;",
-        )?;
+        migrate_v1(conn)?;
     }
     if version < 2 {
-        conn.execute_batch(
-            "ALTER TABLE stale_accounts ADD COLUMN flag_kind TEXT NOT NULL DEFAULT 'stale_balance';
-
-            CREATE TABLE IF NOT EXISTS gmail_cursors (
-                mailbox TEXT PRIMARY KEY,
-                uidvalidity INTEGER NOT NULL,
-                last_uid INTEGER NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS gmail_messages (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                message_id TEXT NOT NULL UNIQUE,
-                mailbox TEXT NOT NULL,
-                uidvalidity INTEGER NOT NULL,
-                uid INTEGER NOT NULL,
-                from_address TEXT NOT NULL,
-                from_domain TEXT NOT NULL,
-                subject TEXT NOT NULL,
-                received_at TEXT NOT NULL,
-                body_text TEXT NOT NULL,
-                attachments_json TEXT NOT NULL,
-                classification_kind TEXT NOT NULL,
-                classification_source TEXT NOT NULL,
-                classification_json TEXT NOT NULL,
-                event_id INTEGER REFERENCES ingest_events(id) ON DELETE SET NULL,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_gmail_messages_event_id ON gmail_messages(event_id);
-
-            PRAGMA user_version = 2;",
-        )?;
+        migrate_v2(conn)?;
     }
+    if version < 3 {
+        migrate_v3(conn)?;
+    }
+    Ok(())
+}
+
+fn migrate_v1(conn: &Connection) -> Result<(), Error> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS ingest_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_type TEXT NOT NULL,
+            source TEXT NOT NULL,
+            dedup_key TEXT,
+            summary TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            status TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_ingest_events_status ON ingest_events(status);
+        CREATE INDEX IF NOT EXISTS idx_ingest_events_dedup ON ingest_events(dedup_key);
+
+        CREATE TABLE IF NOT EXISTS event_actions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_id INTEGER NOT NULL REFERENCES ingest_events(id) ON DELETE CASCADE,
+            action_key TEXT NOT NULL,
+            target_service TEXT NOT NULL,
+            action_type TEXT NOT NULL,
+            request_json TEXT NOT NULL,
+            status TEXT NOT NULL,
+            remote_id TEXT,
+            response_json TEXT,
+            error_message TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(event_id, action_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_event_actions_event_id ON event_actions(event_id);
+
+        CREATE TABLE IF NOT EXISTS sync_state (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS tracked_shortfalls (
+            shortfall_key TEXT PRIMARY KEY,
+            todo_id TEXT,
+            account_name TEXT NOT NULL,
+            amount_yen INTEGER NOT NULL,
+            deadline_at TEXT NOT NULL,
+            resolved_at TEXT,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS stale_accounts (
+            account_key TEXT PRIMARY KEY,
+            reason TEXT NOT NULL,
+            flagged_at TEXT NOT NULL,
+            cleared_at TEXT
+        );
+
+        PRAGMA user_version = 1;",
+    )?;
+    Ok(())
+}
+
+fn migrate_v2(conn: &Connection) -> Result<(), Error> {
+    conn.execute_batch(
+        "ALTER TABLE stale_accounts ADD COLUMN flag_kind TEXT NOT NULL DEFAULT 'stale_balance';
+
+        CREATE TABLE IF NOT EXISTS gmail_cursors (
+            mailbox TEXT PRIMARY KEY,
+            uidvalidity INTEGER NOT NULL,
+            last_uid INTEGER NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS gmail_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            message_id TEXT NOT NULL UNIQUE,
+            mailbox TEXT NOT NULL,
+            uidvalidity INTEGER NOT NULL,
+            uid INTEGER NOT NULL,
+            from_address TEXT NOT NULL,
+            from_domain TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            received_at TEXT NOT NULL,
+            body_text TEXT NOT NULL,
+            attachments_json TEXT NOT NULL,
+            classification_kind TEXT NOT NULL,
+            classification_source TEXT NOT NULL,
+            classification_json TEXT NOT NULL,
+            event_id INTEGER REFERENCES ingest_events(id) ON DELETE SET NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_gmail_messages_event_id ON gmail_messages(event_id);
+
+        PRAGMA user_version = 2;",
+    )?;
+    Ok(())
+}
+
+fn migrate_v3(conn: &Connection) -> Result<(), Error> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS gmail_service_cursors (
+            mailbox TEXT PRIMARY KEY,
+            uidvalidity INTEGER NOT NULL,
+            last_uid INTEGER NOT NULL,
+            completed INTEGER NOT NULL DEFAULT 0,
+            scanned_messages INTEGER NOT NULL DEFAULT 0,
+            registered INTEGER NOT NULL DEFAULT 0,
+            skipped_duplicate INTEGER NOT NULL DEFAULT 0,
+            failed INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
+        );
+
+        PRAGMA user_version = 3;",
+    )?;
     Ok(())
 }
 
@@ -958,5 +1094,46 @@ mod tests {
             store.list_stale_accounts().expect("list").is_empty(),
             "stale accounts cleared"
         );
+    }
+
+    #[test]
+    fn gmail_service_cursor_is_independent_from_regular_gmail_cursor() {
+        let store = Store::open_in_memory().expect("in-memory store");
+        store
+            .set_gmail_cursor("INBOX", 100, 500)
+            .expect("set regular");
+        store
+            .set_gmail_service_cursor(&GmailServiceCursorUpdate {
+                mailbox: "INBOX",
+                uidvalidity: 100,
+                last_uid: 120,
+                completed: false,
+                scanned_messages: 120,
+                registered: 4,
+                skipped_duplicate: 2,
+                failed: 0,
+            })
+            .expect("set service cursor");
+
+        let regular = store
+            .get_gmail_cursor("INBOX")
+            .expect("get regular")
+            .expect("regular exists");
+        assert_eq!(
+            regular.last_uid, 500,
+            "regular cursor must remain untouched"
+        );
+
+        let audit = store
+            .get_gmail_service_cursor("INBOX")
+            .expect("get audit")
+            .expect("audit exists");
+        assert_eq!(audit.uidvalidity, 100);
+        assert_eq!(audit.last_uid, 120);
+        assert!(!audit.completed);
+        assert_eq!(audit.scanned_messages, 120);
+        assert_eq!(audit.registered, 4);
+        assert_eq!(audit.skipped_duplicate, 2);
+        assert_eq!(audit.failed, 0);
     }
 }

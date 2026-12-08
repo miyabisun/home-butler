@@ -9,6 +9,7 @@ pub mod email_parse;
 pub mod error;
 pub mod gmail;
 pub mod gmail_router;
+pub mod gmail_service_audit;
 pub mod http;
 pub mod mcp;
 pub mod orchestrator;

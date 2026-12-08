@@ -66,6 +66,7 @@ pub fn api_router(state: AppState) -> Router {
         .route("/reconcile/check", post(reconcile_check))
         .route("/sync/shoebox", post(sync_shoebox))
         .route("/sync/gmail", post(sync_gmail))
+        .route("/sync/gmail-services", post(sync_gmail_services))
         .route("/sync/market-prices", post(sync_market_prices))
         .route("/events", get(list_events))
         .route("/events/{id}", get(get_event))
@@ -190,6 +191,11 @@ async fn sync_shoebox(State(orch): State<AppState>) -> Result<Json<Value>, Error
 
 async fn sync_gmail(State(orch): State<AppState>) -> Result<Json<Value>, Error> {
     let res = orch.sync_gmail().await?;
+    Ok(Json(json!(res)))
+}
+
+async fn sync_gmail_services(State(orch): State<AppState>) -> Result<Json<Value>, Error> {
+    let res = orch.sync_gmail_services().await?;
     Ok(Json(json!(res)))
 }
 

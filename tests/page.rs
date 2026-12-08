@@ -53,7 +53,7 @@ fn screenshot_dir() -> Option<PathBuf> {
 async fn wait_for_dashboard(page: &Page) {
     page.until(
         "dashboard rendered",
-        "return document.body.innerText.includes('¥100,000') && document.body.innerText.includes('生活費口座');",
+        "return document.body.innerText.includes('¥100,000') && document.body.innerText.includes('生活費口座') && document.body.innerText.includes('Gmail サービス棚卸し');",
         json!(null),
     )
     .await;
@@ -101,6 +101,18 @@ async fn layout_1440x900(page: Arc<Page>, server: Arc<Server>) {
     wait_for_dashboard(&page).await;
 
     set_theme(&page, "dark").await;
+    // Trigger Gmail service audit from Overview tab and wait for live result banner
+    page.js(
+        "Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === 'サービス棚卸し')?.click();",
+        json!(null),
+    )
+    .await;
+    page.until(
+        "gmail service audit completed with status banner",
+        "return document.querySelector('.status-banner')?.innerText.includes('Gmail サービス棚卸し完了');",
+        json!(null),
+    )
+    .await;
     assert_no_horizontal_overflow(&page, "1440x900 dark overview").await;
     maybe_capture(&page, "overview-1440-dark.png").await;
 
@@ -154,13 +166,13 @@ async fn layout_1440x900(page: Arc<Page>, server: Arc<Server>) {
     .await;
     page.until(
         "history tab rendered with gmail and service-ledger events",
-        "return document.body.innerText.includes('監査ログ・メール振り分け') && document.body.innerText.includes('クレカ速報') && document.body.innerText.includes('サービス登録') && document.body.innerText.includes('再実行');",
+        "return document.body.innerText.includes('監査ログ・メール振り分け') && document.body.innerText.includes('Gmailサービス棚卸し') && document.body.innerText.includes('クレカ速報') && document.body.innerText.includes('サービス登録') && document.body.innerText.includes('再実行');",
         json!(null),
     )
     .await;
-    // Expand details on service-ledger events so action labels are visible in screenshots
+    // Expand details on service-ledger events and keep toolbar + top audit event in frame
     page.js(
-        "document.querySelectorAll('details.event-details').forEach(d => { d.open = true; }); const target = Array.from(document.querySelectorAll('.event-card')).find(el => el.innerText.includes('一部失敗') || el.innerText.includes('サービス登録: Example Cloud')); target?.scrollIntoView({ block: 'start' });",
+        "document.querySelectorAll('details.event-details').forEach(d => { d.open = true; }); window.scrollTo(0, 0);",
         json!(null),
     )
     .await;
@@ -177,7 +189,10 @@ async fn layout_1440x900(page: Arc<Page>, server: Arc<Server>) {
     set_theme(&page, "dark").await;
     assert_no_horizontal_overflow(&page, "1440x900 dark history").await;
     maybe_capture(&page, "history-1440-dark.png").await;
+    verify_history_retry_and_rerun(&page).await;
+}
 
+async fn verify_history_retry_and_rerun(page: &Page) {
     // Click retry button on the failed service-ledger shoebox event if present, then rerun Gmail event
     page.js(
         "Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '再試行')?.click();",
@@ -211,6 +226,11 @@ async fn layout_375x812(page: Arc<Page>, server: Arc<Server>) {
     wait_for_dashboard(&page).await;
 
     set_theme(&page, "dark").await;
+    page.js(
+        "const el = document.getElementById('service-audit-heading')?.closest('section'); if (el) window.scrollTo(0, Math.max(0, el.getBoundingClientRect().top + window.scrollY - 60));",
+        json!(null),
+    )
+    .await;
     assert_no_horizontal_overflow(&page, "375x812 dark overview").await;
     maybe_capture(&page, "overview-375-dark.png").await;
 
@@ -220,7 +240,7 @@ async fn layout_375x812(page: Arc<Page>, server: Arc<Server>) {
     maybe_capture(&page, "overview-375-light.png").await;
 
     page.js(
-        "document.getElementById('tab-history').click();",
+        "window.scrollTo(0, 0); document.getElementById('tab-history').click();",
         json!(null),
     )
     .await;
@@ -231,7 +251,7 @@ async fn layout_375x812(page: Arc<Page>, server: Arc<Server>) {
     )
     .await;
     page.js(
-        "document.querySelectorAll('details.event-details').forEach(d => { d.open = true; }); const target = Array.from(document.querySelectorAll('.event-card')).find(el => el.innerText.includes('一部失敗') || el.innerText.includes('サービス登録: Example Cloud')); target?.scrollIntoView({ block: 'start' });",
+        "document.querySelectorAll('details.event-details').forEach(d => { d.open = true; }); window.scrollTo(0, 0);",
         json!(null),
     )
     .await;
@@ -250,6 +270,11 @@ async fn layout_320x640_and_keyboard(page: Arc<Page>, server: Arc<Server>) {
     wait_for_dashboard(&page).await;
 
     set_theme(&page, "dark").await;
+    page.js(
+        "const el = document.getElementById('service-audit-heading')?.closest('section'); if (el) window.scrollTo(0, Math.max(0, el.getBoundingClientRect().top + window.scrollY - 60));",
+        json!(null),
+    )
+    .await;
     assert_no_horizontal_overflow(&page, "320x640 dark overview").await;
     maybe_capture(&page, "overview-320-dark.png").await;
 
@@ -260,7 +285,7 @@ async fn layout_320x640_and_keyboard(page: Arc<Page>, server: Arc<Server>) {
 
     // Keyboard tab navigation (ArrowRight on tablist switches to History)
     page.js(
-        "document.querySelector('[role=\"tablist\"]').focus();",
+        "window.scrollTo(0, 0); document.querySelector('[role=\"tablist\"]').focus();",
         json!(null),
     )
     .await;
@@ -272,7 +297,7 @@ async fn layout_320x640_and_keyboard(page: Arc<Page>, server: Arc<Server>) {
     )
     .await;
     page.js(
-        "document.querySelectorAll('details.event-details').forEach(d => { d.open = true; }); const target = Array.from(document.querySelectorAll('.event-card')).find(el => el.innerText.includes('一部失敗') || el.innerText.includes('サービス登録: Example Cloud')); target?.scrollIntoView({ block: 'start' });",
+        "document.querySelectorAll('details.event-details').forEach(d => { d.open = true; }); window.scrollTo(0, 0);",
         json!(null),
     )
     .await;

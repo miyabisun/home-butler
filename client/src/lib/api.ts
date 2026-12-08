@@ -89,9 +89,38 @@ export interface StaleAccount {
   flagged_at: string;
 }
 
+export interface GmailServiceAuditCursor {
+  mailbox: string;
+  uidvalidity: number;
+  last_uid: number;
+  completed: boolean;
+  scanned_messages: number;
+  registered: number;
+  skipped_duplicate: number;
+  failed: number;
+  updated_at: string;
+}
+
+export interface GmailServiceAuditResponse {
+  enabled: boolean;
+  service_ledger_enabled: boolean;
+  event_id: number | null;
+  mailbox: string;
+  uidvalidity: number | null;
+  last_uid: number | null;
+  completed: boolean;
+  scanned_messages: number;
+  chunks_fetched: number;
+  candidate_services: number;
+  registered: number;
+  skipped_duplicate: number;
+  failed: number;
+}
+
 export interface DashboardResponse {
   service_health: ServiceHealth;
   gmail_enabled?: boolean;
+  gmail_service_audit?: GmailServiceAuditCursor | null;
   runway: DashboardRunway | null;
   review_count: number | null;
   open_todos: TodoItem[];
@@ -176,6 +205,11 @@ export async function triggerGmailSync(): Promise<unknown> {
   return parseJson<unknown>(resp);
 }
 
+export async function triggerGmailServicesSync(): Promise<GmailServiceAuditResponse> {
+  const resp = await fetch("/api/sync/gmail-services", { method: "POST" });
+  return parseJson<GmailServiceAuditResponse>(resp);
+}
+
 export async function retryEvent(eventId: number): Promise<EventWithActions> {
   const resp = await fetch(`/api/events/${eventId}/retry`, { method: "POST" });
   return parseJson<EventWithActions>(resp);
@@ -234,6 +268,8 @@ export function eventTypeLabel(eventType: string): string {
   switch (eventType) {
     case "gmail_message":
       return "Gmail振り分け";
+    case "gmail_service_audit":
+      return "Gmailサービス棚卸し";
     case "file_moneytree":
       return "Moneytree取込";
     case "file_moneyforward":
@@ -292,6 +328,8 @@ export function targetServiceLabel(service: string): string {
       return "market-data";
     case "llm":
       return "LLM";
+    case "gmail":
+      return "Gmail";
     default:
       return service;
   }
@@ -301,6 +339,8 @@ export function actionTypeLabel(actionType: string): string {
   switch (actionType) {
     case "service_upsert":
       return "サービス登録";
+    case "imap_header_scan":
+      return "ヘッダ走査";
     case "bill_upsert":
       return "請求登録";
     case "todo_upsert":

@@ -9,8 +9,9 @@ use std::{
 };
 
 use axum::{Json, Router, routing::get};
-use home_butler::db::{NewGmailMessageRecord, Store};
-use serde_json::json;
+use home_butler::db::{GmailServiceCursorUpdate, NewGmailMessageRecord, Store};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 pub const TRIES: usize = 5;
 
@@ -130,10 +131,17 @@ async fn start_mock_downstream() -> String {
         .route("/api/runway", get(|| async { Json(sample_runway_json()) }))
         .route(
             "/api/services",
-            axum::routing::post(|| async {
+            axum::routing::post(|Json(body): Json<Value>| async move {
+                let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+                if name == "東京電力" {
+                    return (
+                        axum::http::StatusCode::CONFLICT,
+                        Json(json!({"code": "duplicate", "existing_id": 10})),
+                    );
+                }
                 (
                     axum::http::StatusCode::CREATED,
-                    Json(json!({"id": 55, "name": "Example Cloud", "source": "Gmail (2026-05)"})),
+                    Json(json!({"id": 55, "name": name, "source": "Gmail (2026-05)"})),
                 )
             }),
         )
@@ -353,11 +361,157 @@ fn seed_service_ledger_events(store: &Store) {
     store
         .mark_action_failed(poll_aid, "service-ledger HTTP 503 Service Unavailable")
         .unwrap();
+    seed_gmail_service_audit(store);
+}
+
+fn seed_gmail_service_audit(store: &Store) {
+    // Keep regular gmail_cursors ahead of mock IMAP UIDs so background sync_gmail is a no-op.
+    store.set_gmail_cursor("INBOX", 7001, 200).unwrap();
+    store
+        .set_gmail_service_cursor(&GmailServiceCursorUpdate {
+            mailbox: "INBOX",
+            uidvalidity: 7001,
+            last_uid: 120,
+            completed: true,
+            scanned_messages: 120,
+            registered: 4,
+            skipped_duplicate: 2,
+            failed: 0,
+        })
+        .unwrap();
+
+    let audit_ev_id = store
+        .create_event(
+            "gmail_service_audit",
+            "gmail",
+            None,
+            "Gmail サービス棚卸し完了（走査 120 件 / 新規登録 4 件 / 重複スキップ 2 件）",
+            &json!({
+                "mailbox": "INBOX",
+                "uidvalidity": 7001,
+                "last_uid": 120,
+                "completed": true,
+                "scanned_messages": 120,
+                "registered": 4,
+                "skipped_duplicate": 2,
+                "failed": 0
+            }),
+            "succeeded",
+        )
+        .unwrap();
+    let audit_aid = store
+        .upsert_action(
+            audit_ev_id,
+            "service:audit:jibunbank.co.jp",
+            "service_ledger",
+            "service_upsert",
+            &json!({
+                "name": "auじぶん銀行",
+                "website_url": "https://jibunbank.co.jp",
+                "source": "Gmail (2026-05)"
+            }),
+        )
+        .unwrap();
+    store
+        .mark_action_succeeded(audit_aid, Some("56"), Some(&json!({"id": 56})))
+        .unwrap();
+}
+
+async fn start_mock_imap() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let messages: Vec<(u32, &'static [u8])> = vec![
+        (
+            121,
+            b"From: \"Acme Cloud\" <noreply@acme-cloud.jp>\r\nSubject: \xE4\xBC\x9A\xE5\x93\xA1\xE7\x99\xBB\xE9\x8C\xB2\xE5\xAE\x8C\xE4\xBA\x86\xE3\x81\xAE\xE3\x81\x8A\xE7\x9F\xA5\xE3\x82\x89\xE3\x81\x9B\r\nDate: Sun, 10 May 2026 09:00:00 +0900\r\nMessage-ID: <e2e-audit-121@acme-cloud.jp>\r\n\r\n",
+        ),
+        (
+            122,
+            b"From: \xE6\x9D\xB1\xE4\xBA\xAC\xE9\x9B\xBB\xE5\x8A\x9B <info@tepco.co.jp>\r\nSubject: \xE3\x81\x94\xE8\xAB\x8B\xE6\xB1\x82\xE9\x87\x91\xE9\xA1\x8D\xE7\xA2\xBA\xE5\xAE\x9A\xE3\x81\xAE\xE3\x81\x94\xE6\xA1\x88\xE5\x86\x85\r\nDate: Sun, 10 May 2026 09:05:00 +0900\r\nMessage-ID: <e2e-audit-122@tepco.co.jp>\r\n\r\n",
+        ),
+        (
+            123,
+            b"From: Friend <friend@gmail.com>\r\nSubject: \xE9\xA0\x98\xE5\x8F\x8E\xE6\x9B\xB8\xE9\x80\x81\xE3\x82\x8A\xE3\x81\xBE\xE3\x81\x99\r\nDate: Sun, 10 May 2026 09:10:00 +0900\r\nMessage-ID: <e2e-audit-123@gmail.com>\r\n\r\n",
+        ),
+    ];
+    tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            let messages = messages.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(socket);
+                if reader
+                    .get_mut()
+                    .write_all(b"* OK mock IMAP ready\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                loop {
+                    let mut line = String::new();
+                    let Ok(n) = reader.read_line(&mut line).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    let tag = line.split_whitespace().next().unwrap_or("A000");
+                    if line.contains(" LOGIN ") {
+                        let _ = reader
+                            .get_mut()
+                            .write_all(format!("{tag} OK LOGIN\r\n").as_bytes())
+                            .await;
+                    } else if line.contains(" EXAMINE ") {
+                        let _ = reader
+                            .get_mut()
+                            .write_all(
+                                format!("* OK [UIDVALIDITY 7001]\r\n{tag} OK EXAMINE\r\n")
+                                    .as_bytes(),
+                            )
+                            .await;
+                    } else if line.contains(" UID SEARCH ") {
+                        let _ = reader
+                            .get_mut()
+                            .write_all(
+                                format!("* SEARCH 121 122 123\r\n{tag} OK SEARCH\r\n").as_bytes(),
+                            )
+                            .await;
+                    } else if line.contains(" UID FETCH ") {
+                        for (uid, raw) in &messages {
+                            let prefix = format!(
+                                "* {uid} FETCH (UID {uid} BODY[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID LIST-UNSUBSCRIBE LIST-ID)] {{{}}}\r\n",
+                                raw.len()
+                            );
+                            let _ = reader.get_mut().write_all(prefix.as_bytes()).await;
+                            let _ = reader.get_mut().write_all(raw).await;
+                            let _ = reader.get_mut().write_all(b")\r\n").await;
+                        }
+                        let _ = reader
+                            .get_mut()
+                            .write_all(format!("{tag} OK FETCH\r\n").as_bytes())
+                            .await;
+                    } else if line.contains(" LOGOUT") {
+                        let _ = reader
+                            .get_mut()
+                            .write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes())
+                            .await;
+                        break;
+                    }
+                    let _ = reader.get_mut().flush().await;
+                }
+            });
+        }
+    });
+    format!("plain://{addr}")
 }
 
 impl Server {
     pub async fn start() -> Self {
         let downstream = start_mock_downstream().await;
+        let imap_host = start_mock_imap().await;
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("home-butler.db");
         seed_test_db(&db_path);
@@ -372,6 +526,10 @@ impl Server {
                 .env("TODO_LIST_URL", &downstream)
                 .env("SHOEBOX_URL", &downstream)
                 .env("SERVICE_LEDGER_URL", &downstream)
+                .env("GMAIL_IMAP_HOST", &imap_host)
+                .env("GMAIL_USER", "e2e@gmail.com")
+                .env("GMAIL_APP_PASSWORD", "e2e-app-pw")
+                .env("GMAIL_POLL_INTERVAL_SECS", "3600")
                 .env("LOG_LEVEL", "info")
                 .stdout(File::create(&log).unwrap())
                 .stderr(Stdio::null())

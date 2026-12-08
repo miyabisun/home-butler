@@ -1037,19 +1037,28 @@ fn is_service_registration_text(subject: &str, combined: &str) -> bool {
     en_kws.iter().any(|kw| lower_combined.contains(kw))
 }
 
-fn infer_service_name(email: &ParsedEmail) -> Option<String> {
-    let domain = email.from_domain.as_str();
+/// Returns the canonical Japanese/brand service name for a known financial, utility, or EC domain.
+#[must_use]
+pub(crate) fn infer_known_domain_service_name(domain: &str, from_raw: &str) -> Option<String> {
     if domain_matches(domain, BANK_DOMAINS) {
-        return sanitize_service_name(&infer_bank_name(domain, &email.from_raw));
+        return sanitize_service_name(&infer_bank_name(domain, from_raw));
     }
     if domain_matches(domain, CARD_DOMAINS)
         || domain_matches(domain, SECURITIES_DOMAINS)
         || domain_matches(domain, UTILITY_DOMAINS)
     {
-        return sanitize_service_name(&infer_issuer_name(domain, &email.from_raw));
+        return sanitize_service_name(&infer_issuer_name(domain, from_raw));
     }
     if domain_matches(domain, EC_DOMAINS) {
         return sanitize_service_name(&infer_ec_store_name(domain));
+    }
+    None
+}
+
+fn infer_service_name(email: &ParsedEmail) -> Option<String> {
+    let domain = email.from_domain.as_str();
+    if let Some(known) = infer_known_domain_service_name(domain, &email.from_raw) {
+        return Some(known);
     }
     if let Some((display, _)) = email.from_raw.split_once('<') {
         let cleaned = display.trim().trim_matches('"').trim_matches('\'').trim();

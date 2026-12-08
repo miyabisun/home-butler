@@ -7,17 +7,22 @@
     statusLabel,
     targetServiceLabel,
     type EventWithActions,
+    type GmailServiceAuditResponse,
   } from "../lib/api";
 
   interface Props {
     events: EventWithActions[];
     gmailEnabled: boolean;
     syncingGmail: boolean;
+    syncingGmailServices: boolean;
+    lastServiceAudit: GmailServiceAuditResponse | null;
+    serviceAuditError: string | null;
     retryingId: number | null;
     focusedEventId: number | null;
     onRetry: (eventId: number) => void;
     onRerun: (eventId: number) => void;
     onGmailSync: () => void;
+    onGmailServicesSync: () => void;
     onRefresh: () => void;
   }
 
@@ -25,11 +30,15 @@
     events,
     gmailEnabled,
     syncingGmail,
+    syncingGmailServices,
+    lastServiceAudit,
+    serviceAuditError,
     retryingId,
     focusedEventId,
     onRetry,
     onRerun,
     onGmailSync,
+    onGmailServicesSync,
     onRefresh,
   }: Props = $props();
 
@@ -41,7 +50,17 @@
       if (typeFilter === "gmail" && ev.event_type !== "gmail_message") {
         return false;
       }
-      if (typeFilter === "other" && ev.event_type === "gmail_message") {
+      if (
+        typeFilter === "service_audit" &&
+        ev.event_type !== "gmail_service_audit"
+      ) {
+        return false;
+      }
+      if (
+        typeFilter === "other" &&
+        (ev.event_type === "gmail_message" ||
+          ev.event_type === "gmail_service_audit")
+      ) {
         return false;
       }
       if (statusFilter !== "all" && ev.status !== statusFilter) {
@@ -50,6 +69,11 @@
       return true;
     }),
   );
+
+  function auditMetric(ev: EventWithActions, key: string): number | null {
+    const raw = ev.payload_json?.[key];
+    return typeof raw === "number" ? raw : null;
+  }
 
   function gmailClassification(ev: EventWithActions): string | null {
     const raw = ev.payload_json?.classification_kind;
@@ -80,6 +104,7 @@
         >
           <option value="all">すべて</option>
           <option value="gmail">メール振り分け</option>
+          <option value="service_audit">サービス棚卸し</option>
           <option value="other">その他</option>
         </select>
       </span>
@@ -100,10 +125,18 @@
         <button
           type="button"
           class="btn"
-          disabled={syncingGmail}
+          disabled={syncingGmail || syncingGmailServices}
           onclick={onGmailSync}
         >
           {syncingGmail ? "同期中…" : "Gmail 同期"}
+        </button>
+        <button
+          type="button"
+          class="btn"
+          disabled={syncingGmail || syncingGmailServices}
+          onclick={onGmailServicesSync}
+        >
+          {syncingGmailServices ? "棚卸し中…" : "サービス棚卸し"}
         </button>
       {/if}
       <button type="button" class="btn btn-primary" onclick={onRefresh}>
@@ -111,6 +144,27 @@
       </button>
     </div>
   </div>
+
+  {#if serviceAuditError}
+    <div class="alert-banner" role="alert" style="margin-bottom: var(--sp-3)">
+      <span>Gmail サービス棚卸しエラー: {serviceAuditError}</span>
+    </div>
+  {/if}
+
+  {#if lastServiceAudit}
+    <div class="status-banner" role="status" style="margin-bottom: var(--sp-3)">
+      <strong>
+        {lastServiceAudit.completed
+          ? "Gmail サービス棚卸し完了"
+          : "Gmail サービス棚卸し実行結果"}
+      </strong>
+      <span class="tabular-nums">
+        （走査 {lastServiceAudit.scanned_messages} 件 / 新規登録 {lastServiceAudit.registered}
+        件 / 重複スキップ {lastServiceAudit.skipped_duplicate} 件{#if lastServiceAudit.failed > 0}
+          / 失敗 {lastServiceAudit.failed} 件{/if}）
+      </span>
+    </div>
+  {/if}
 
   {#if filteredEvents.length === 0}
     <div class="card">
@@ -169,6 +223,20 @@
             <span>{eventTypeLabel(ev.event_type)}</span>
             <span>{ev.source}</span>
             <span>{formatDateShort(ev.created_at)}</span>
+            {#if ev.event_type === "gmail_service_audit"}
+              {@const scanned = auditMetric(ev, "scanned_messages")}
+              {@const registered = auditMetric(ev, "registered")}
+              {@const skipped = auditMetric(ev, "skipped_duplicate")}
+              {#if scanned !== null}
+                <span>走査 {scanned} 件</span>
+              {/if}
+              {#if registered !== null}
+                <span>新規登録 {registered} 件</span>
+              {/if}
+              {#if skipped !== null}
+                <span>重複スキップ {skipped} 件</span>
+              {/if}
+            {/if}
           </div>
 
           {#if ev.actions.length > 0 || sender || subject}

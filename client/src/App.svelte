@@ -4,12 +4,14 @@
     fetchDashboard,
     rerunEvent,
     retryEvent,
+    triggerGmailServicesSync,
     triggerGmailSync,
     triggerReconcileCheck,
     triggerShoeboxSync,
     uploadFiles,
     type DashboardResponse,
     type FileIngestResponse,
+    type GmailServiceAuditResponse,
   } from "./lib/api";
   import { createThemeState } from "./lib/theme.svelte";
   import HistoryTab from "./pages/HistoryTab.svelte";
@@ -27,6 +29,8 @@
   let retryingId = $state<number | null>(null);
   let lastIngest = $state<FileIngestResponse | null>(null);
   let ingestError = $state<string | null>(null);
+  let lastServiceAudit = $state<GmailServiceAuditResponse | null>(null);
+  let serviceAuditError = $state<string | null>(null);
   let focusedEventId = $state<number | null>(null);
   let helpDialogEl = $state<HTMLDialogElement | null>(null);
 
@@ -124,6 +128,22 @@
     } catch (err) {
       loadError =
         err instanceof Error ? err.message : "Gmail 同期に失敗しました";
+    } finally {
+      busyAction = null;
+    }
+  }
+
+  async function handleGmailServicesSync() {
+    busyAction = "gmail_services";
+    serviceAuditError = null;
+    try {
+      lastServiceAudit = await triggerGmailServicesSync();
+      await loadDashboard();
+    } catch (err) {
+      serviceAuditError =
+        err instanceof Error
+          ? err.message
+          : "Gmail サービス棚卸しに失敗しました";
     } finally {
       busyAction = null;
     }
@@ -312,9 +332,12 @@
           {busyAction}
           {lastIngest}
           {ingestError}
+          {lastServiceAudit}
+          {serviceAuditError}
           onUpload={(files) => void handleUpload(files)}
           onReconcileCheck={() => void handleReconcileCheck()}
           onShoeboxSync={() => void handleShoeboxSync()}
+          onGmailServicesSync={() => void handleGmailServicesSync()}
           onRefresh={() => void loadDashboard()}
         />
       </div>
@@ -324,11 +347,15 @@
           events={dashboard.recent_events}
           gmailEnabled={Boolean(dashboard.gmail_enabled)}
           syncingGmail={busyAction === "gmail"}
+          syncingGmailServices={busyAction === "gmail_services"}
+          {lastServiceAudit}
+          {serviceAuditError}
           {retryingId}
           {focusedEventId}
           onRetry={(id) => void handleRetry(id)}
           onRerun={(id) => void handleRerun(id)}
           onGmailSync={() => void handleGmailSync()}
+          onGmailServicesSync={() => void handleGmailServicesSync()}
           onRefresh={() => void loadDashboard()}
         />
       </div>

@@ -5,6 +5,7 @@
     formatYen,
     type DashboardResponse,
     type FileIngestResponse,
+    type GmailServiceAuditResponse,
   } from "../lib/api";
 
   interface Props {
@@ -12,9 +13,12 @@
     busyAction: string | null;
     lastIngest: FileIngestResponse | null;
     ingestError: string | null;
+    lastServiceAudit: GmailServiceAuditResponse | null;
+    serviceAuditError: string | null;
     onUpload: (files: File[]) => void;
     onReconcileCheck: () => void;
     onShoeboxSync: () => void;
+    onGmailServicesSync: () => void;
     onRefresh: () => void;
   }
 
@@ -23,9 +27,12 @@
     busyAction,
     lastIngest,
     ingestError,
+    lastServiceAudit,
+    serviceAuditError,
     onUpload,
     onReconcileCheck,
     onShoeboxSync,
+    onGmailServicesSync,
     onRefresh,
   }: Props = $props();
 
@@ -39,6 +46,12 @@
   );
   let earliestDeadline = $derived(
     shortfalls.length > 0 ? shortfalls[0].funding_deadline_at : null,
+  );
+  let auditSummary = $derived(dashboard.gmail_service_audit ?? null);
+  let showServiceAuditCard = $derived(
+    Boolean(dashboard.gmail_enabled) ||
+      auditSummary !== null ||
+      lastServiceAudit !== null,
   );
 
   function handleFileChange(event: Event) {
@@ -246,6 +259,71 @@
     </div>
   {/if}
 </section>
+
+{#if showServiceAuditCard}
+  <section class="card" aria-labelledby="service-audit-heading">
+    <div class="section-header">
+      <div class="toolbar">
+        <h2 id="service-audit-heading" class="section-title">
+          Gmail サービス棚卸し
+        </h2>
+        {#if auditSummary}
+          <span class="badge" class:badge-accent={!auditSummary.completed}>
+            {auditSummary.completed ? "走査完了" : "途中まで走査済"}
+          </span>
+        {:else}
+          <span class="badge">未実行</span>
+        {/if}
+      </div>
+      {#if dashboard.gmail_enabled}
+        <button
+          type="button"
+          class="btn"
+          disabled={busyAction !== null}
+          onclick={onGmailServicesSync}
+        >
+          {busyAction === "gmail_services" ? "棚卸し中…" : "サービス棚卸し"}
+        </button>
+      {/if}
+    </div>
+
+    {#if lastServiceAudit}
+      <div class="status-banner" role="status">
+        <strong>
+          {lastServiceAudit.completed
+            ? "Gmail サービス棚卸し完了"
+            : "Gmail サービス棚卸し実行結果"}
+        </strong>
+        <span class="tabular-nums">
+          （走査 {lastServiceAudit.scanned_messages} 件 / 新規登録 {lastServiceAudit.registered}
+          件 / 重複スキップ {lastServiceAudit.skipped_duplicate} 件{#if lastServiceAudit.failed > 0}
+            / 失敗 {lastServiceAudit.failed} 件{/if}）
+        </span>
+      </div>
+    {:else if auditSummary}
+      <div class="item-meta tabular-nums">
+        <span>走査 {auditSummary.scanned_messages} 件</span>
+        <span>新規登録 {auditSummary.registered} 件</span>
+        <span>重複スキップ {auditSummary.skipped_duplicate} 件</span>
+        {#if auditSummary.failed > 0}
+          <span class="badge badge-danger">失敗 {auditSummary.failed} 件</span>
+        {/if}
+        <span>最終更新: {formatDateShort(auditSummary.updated_at)}</span>
+      </div>
+    {:else}
+      <p class="muted" style="margin: 0">
+        受信箱のヘッダから利用サービスを静的抽出し、service-ledger
+        へ補完します。
+      </p>
+    {/if}
+
+    {#if serviceAuditError}
+      <div class="alert-banner" role="alert" style="margin-top: var(--sp-3)">
+        <span>Gmail サービス棚卸しエラー: {serviceAuditError}</span>
+      </div>
+    {/if}
+  </section>
+{/if}
 
 <div class="panel-grid">
   <section class="card" aria-labelledby="shortfall-heading">

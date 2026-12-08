@@ -1029,3 +1029,342 @@ async fn gmail_service_registration_and_confirmed_service_enrichment_with_409_an
         .expect("rerun service_registration event");
     assert_eq!(rerun.event.status, "succeeded");
 }
+
+fn expand_uid_set(set: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    for part in set.split(',') {
+        if let Some((a, b)) = part.split_once(':') {
+            if let (Ok(start), Ok(end)) = (a.parse::<u32>(), b.parse::<u32>()) {
+                out.extend(start..=end);
+            }
+        } else if let Ok(uid) = part.parse::<u32>() {
+            out.push(uid);
+        }
+    }
+    out
+}
+
+async fn start_chunked_header_mock_imap(
+    headers: Arc<Vec<(u32, Vec<u8>)>>,
+    drop_after_chunks: Arc<std::sync::atomic::AtomicUsize>,
+    uidvalidity: u32,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            let headers = Arc::clone(&headers);
+            let drop_after_chunks = Arc::clone(&drop_after_chunks);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(socket);
+                if reader
+                    .get_mut()
+                    .write_all(b"* OK mock IMAP ready\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let mut chunks_this_conn = 0usize;
+                loop {
+                    let mut line = String::new();
+                    let Ok(n) = reader.read_line(&mut line).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    let tag = line.split_whitespace().next().unwrap_or("A000");
+                    if line.contains(" LOGIN ") {
+                        let _ = reader
+                            .get_mut()
+                            .write_all(format!("{tag} OK LOGIN\r\n").as_bytes())
+                            .await;
+                    } else if line.contains(" EXAMINE ") {
+                        let _ = reader
+                            .get_mut()
+                            .write_all(
+                                format!("* OK [UIDVALIDITY {uidvalidity}]\r\n{tag} OK EXAMINE\r\n")
+                                    .as_bytes(),
+                            )
+                            .await;
+                    } else if line.contains(" UID SEARCH ") {
+                        let uids: String = headers
+                            .iter()
+                            .map(|(u, _)| u.to_string())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let _ = reader
+                            .get_mut()
+                            .write_all(format!("* SEARCH {uids}\r\n{tag} OK SEARCH\r\n").as_bytes())
+                            .await;
+                    } else if line.contains(" UID FETCH ") {
+                        let drop_limit = drop_after_chunks.load(Ordering::SeqCst);
+                        if drop_limit > 0 && chunks_this_conn >= drop_limit {
+                            // Simulate abrupt network drop mid-backfill.
+                            break;
+                        }
+                        chunks_this_conn += 1;
+                        let uid_set = line.split_whitespace().nth(3).unwrap_or("");
+                        let requested = expand_uid_set(uid_set);
+                        for uid in requested {
+                            if let Some((_, raw)) = headers.iter().find(|(u, _)| *u == uid) {
+                                let prefix = format!(
+                                    "* {uid} FETCH (UID {uid} BODY[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID LIST-UNSUBSCRIBE LIST-ID)] {{{}}}\r\n",
+                                    raw.len()
+                                );
+                                let _ = reader.get_mut().write_all(prefix.as_bytes()).await;
+                                let _ = reader.get_mut().write_all(raw).await;
+                                let _ = reader.get_mut().write_all(b")\r\n").await;
+                            }
+                        }
+                        let _ = reader
+                            .get_mut()
+                            .write_all(format!("{tag} OK FETCH\r\n").as_bytes())
+                            .await;
+                    } else if line.contains(" LOGOUT") {
+                        let _ = reader
+                            .get_mut()
+                            .write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes())
+                            .await;
+                        break;
+                    }
+                    let _ = reader.get_mut().flush().await;
+                }
+            });
+        }
+    });
+    addr.to_string()
+}
+
+fn build_audit_test_headers() -> Vec<(u32, Vec<u8>)> {
+    let entries: &[(u32, &str, &str, &str, &str)] = &[
+        (
+            1,
+            "h1@example-cloud.jp",
+            "\"Example Cloud サポート\" <noreply@mail.example-cloud.jp>",
+            "会員登録完了のお知らせ",
+            "",
+        ),
+        (
+            2,
+            "h2@tepco.co.jp",
+            "東京電力 <info@tepco.co.jp>",
+            "ご請求金額確定のご案内",
+            "",
+        ),
+        (
+            3,
+            "h3@jibunbank.co.jp",
+            "auじぶん銀行 <info@jibunbank.co.jp>",
+            "【auじぶん銀行】口座開設完了のお知らせ",
+            "",
+        ),
+        (
+            4,
+            "h4@amazon.co.jp",
+            "Amazon.co.jp <auto-confirm@amazon.co.jp>",
+            "ご注文の確認",
+            "",
+        ),
+        (
+            5,
+            "h5@sendgrid.net",
+            "Campaign <bounce@em99.sendgrid.net>",
+            "会員登録ありがとう",
+            "",
+        ),
+        (
+            6,
+            "h6@gmail.com",
+            "山田太郎 <taro@gmail.com>",
+            "領収書を送ります",
+            "",
+        ),
+        (
+            7,
+            "h7@dev-group.org",
+            "Dev Group <list@dev-group.org>",
+            "Monthly invoice",
+            "List-Id: <dev.dev-group.org>\r\n",
+        ),
+        (
+            8,
+            "h8@example-cloud.jp",
+            "\"Example Cloud\" <billing@mail.example-cloud.jp>",
+            "ご利用明細確定のお知らせ",
+            "",
+        ),
+        (
+            9,
+            "h9@vpass.ne.jp",
+            "三井住友カード <info@vpass.ne.jp>",
+            "ご利用のお知らせ",
+            "",
+        ),
+        (
+            10,
+            "h10@otp-only.jp",
+            "OTP Service <noreply@otp-only.jp>",
+            "認証コードのお知らせ",
+            "",
+        ),
+    ];
+    entries
+        .iter()
+        .map(|(uid, id, from, subject, extra)| {
+            let raw = format!(
+                "From: {from}\r\nSubject: {subject}\r\nDate: Sun, 10 May 2026 09:00:00 +0900\r\nMessage-ID: <{id}>\r\n{extra}\r\n"
+            );
+            (*uid, raw.into_bytes())
+        })
+        .collect()
+}
+
+fn assert_audit_non_pollution(ds: &SharedDownstream) {
+    let g = ds.lock().unwrap();
+    assert!(
+        g.llm_requests.is_empty(),
+        "service audit must make zero LLM calls"
+    );
+    assert!(
+        g.transactions.is_empty() && g.bills.is_empty() && g.trades.is_empty(),
+        "service audit must not pollute money-ledger"
+    );
+    assert!(
+        g.todos.is_empty(),
+        "service audit must not pollute todo-list"
+    );
+    assert!(
+        g.shoebox_uploads.is_empty(),
+        "service audit must not upload to shoebox"
+    );
+    let names: Vec<&str> = g
+        .services
+        .iter()
+        .filter_map(|(_, v)| v.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "東京電力",
+            "Example Cloud",
+            "auじぶん銀行",
+            "Amazon",
+            "三井住友カード"
+        ],
+        "only contracted services should be registered in service-ledger"
+    );
+    assert_eq!(
+        g.services[0].1["address_status"],
+        json!("verified"),
+        "existing service-ledger address_status must remain intact on 409 duplicate"
+    );
+}
+
+#[tokio::test]
+async fn gmail_service_audit_scans_chunks_without_llm_preserves_other_ledgers_and_resumes_cursor() {
+    let (base_url, ds, _fail_503) = start_service_ledger_mock_downstream().await;
+    ds.lock().unwrap().services.push((
+        10,
+        json!({
+            "id": 10,
+            "name": "東京電力",
+            "website_url": "https://tepco.co.jp",
+            "address_status": "verified",
+            "source": "manual"
+        }),
+    ));
+
+    let mock_headers = Arc::new(build_audit_test_headers());
+    let drop_after_chunks = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    let imap_addr =
+        start_chunked_header_mock_imap(mock_headers, Arc::clone(&drop_after_chunks), 7001).await;
+
+    let store = Arc::new(Store::open_in_memory().expect("in-memory db"));
+    let cfg = Config {
+        money_ledger_url: Some(base_url.clone()),
+        todo_list_url: Some(base_url.clone()),
+        shoebox_url: Some(base_url.clone()),
+        service_ledger_url: Some(base_url.clone()),
+        gmail_imap_host: imap_addr.clone(),
+        gmail_user: Some("test@gmail.com".to_owned()),
+        gmail_app_password: Some("test-app-pw".to_owned()),
+        llm_api_base: Some(format!("{base_url}/v1")),
+        ..Config::default()
+    };
+    let fixed_now = parse_timestamp_or_date("2026-05-10T02:00:00Z").unwrap();
+    let orch = Orchestrator::with_clock(
+        Arc::clone(&store),
+        cfg,
+        Arc::new(NoopQuotes),
+        Arc::new(move || fixed_now),
+    )
+    .expect("orchestrator")
+    .with_gmail_fetcher(Arc::new(ImapGmailFetcher::new_plain(
+        imap_addr,
+        "test@gmail.com".to_owned(),
+        "test-app-pw".to_owned(),
+    )));
+
+    // Run 1: disconnects after chunk 1 (UIDs 1..=3) -> error returned, chunk 1 cursor persisted.
+    let err = orch
+        .sync_gmail_services_with_chunk_size(3)
+        .await
+        .expect_err("simulated mid-scan disconnect must return error");
+    assert!(err.to_string().contains("IMAP"));
+    assert!(store.get_gmail_cursor("INBOX").unwrap().is_none());
+    let mid_cursor = store.get_gmail_service_cursor("INBOX").unwrap().unwrap();
+    assert_eq!(mid_cursor.uidvalidity, 7001);
+    assert_eq!(mid_cursor.last_uid, 3);
+    assert!(!mid_cursor.completed);
+    assert_eq!(mid_cursor.scanned_messages, 3);
+    assert_eq!(mid_cursor.registered, 2);
+    assert_eq!(mid_cursor.skipped_duplicate, 1);
+
+    // Run 2: resumes from UID 4..=10 and completes.
+    drop_after_chunks.store(0, Ordering::SeqCst);
+    let resumed = orch
+        .sync_gmail_services_with_chunk_size(3)
+        .await
+        .expect("resumed audit must succeed");
+    assert!(resumed.enabled && resumed.service_ledger_enabled && resumed.completed);
+    assert_eq!(resumed.uidvalidity, Some(7001));
+    assert_eq!(resumed.last_uid, Some(10));
+    assert_eq!(resumed.scanned_messages, 7);
+    assert_eq!(resumed.chunks_fetched, 3);
+    assert_eq!(resumed.registered, 2);
+    assert_eq!(resumed.skipped_duplicate, 1);
+    assert_eq!(resumed.failed, 0);
+    assert_audit_non_pollution(&ds);
+
+    // Run 3: HTTP POST /api/sync/gmail-services with no new UIDs -> 200 OK, 0 scanned, completed.
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = api_listener.local_addr().unwrap();
+    let app = home_butler::app(&orch);
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(api_listener, app).await;
+    });
+    let resp = reqwest::Client::new()
+        .post(format!("http://{api_addr}/api/sync/gmail-services"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let json_body: Value = resp.json().await.unwrap();
+    server_handle.abort();
+    assert_eq!(json_body["completed"], json!(true));
+    assert_eq!(json_body["scanned_messages"], json!(0));
+    assert_eq!(json_body["last_uid"], json!(10));
+
+    let dash = orch.get_dashboard().await.expect("dashboard");
+    let audit = dash.gmail_service_audit.unwrap();
+    assert!(audit.completed);
+    assert_eq!(audit.last_uid, 10);
+    assert_eq!(audit.scanned_messages, 10);
+    assert_eq!(audit.registered, 4);
+    assert_eq!(audit.skipped_duplicate, 2);
+}

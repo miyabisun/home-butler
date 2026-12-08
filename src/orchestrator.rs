@@ -14,7 +14,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use crate::{
     clients::{DownstreamClients, MarketQuoteProvider, ShoeboxUploadPart},
     config::Config,
-    db::{EventAction, EventWithActions, Store},
+    db::{EventAction, EventWithActions, GmailServiceCursor, Store},
     domain::{
         DetectedFileKind, HOME_BUTLER_SOURCE, MONEYTREE_SYNC_EXTERNAL_KEY, MoneyLedgerImportReport,
         NotificationInput, PlannedAction, RunwayEvent, RunwayReport, ShoeboxDocument,
@@ -135,6 +135,7 @@ pub struct DashboardRunway {
 pub struct DashboardResponse {
     pub service_health: ServiceHealth,
     pub gmail_enabled: bool,
+    pub gmail_service_audit: Option<GmailServiceCursor>,
     pub runway: Option<DashboardRunway>,
     pub review_count: Option<usize>,
     pub open_todos: Vec<TodoItem>,
@@ -169,11 +170,18 @@ impl Orchestrator {
     ) -> Result<Self, String> {
         let gmail: Option<Arc<dyn GmailFetcher>> =
             match (config.gmail_user.clone(), config.gmail_app_password.clone()) {
-                (Some(user), Some(pass)) => Some(Arc::new(ImapGmailFetcher::new_tls(
-                    config.gmail_imap_host.clone(),
-                    user,
-                    pass,
-                ))),
+                (Some(user), Some(pass)) => {
+                    let fetcher = if let Some(addr) = config
+                        .gmail_imap_host
+                        .strip_prefix("plain://")
+                        .filter(|a| a.starts_with("127.0.0.1:") || a.starts_with("[::1]:"))
+                    {
+                        ImapGmailFetcher::new_plain(addr.to_owned(), user, pass)
+                    } else {
+                        ImapGmailFetcher::new_tls(config.gmail_imap_host.clone(), user, pass)
+                    };
+                    Some(Arc::new(fetcher))
+                }
                 _ => None,
             };
         let llm: Option<Arc<dyn LlmClassifier>> = OpenAiLlmClassifier::from_config(&config)?
@@ -1273,6 +1281,9 @@ impl Orchestrator {
             .any(|t| t.external_key.as_deref() == Some(MONEYTREE_SYNC_EXTERNAL_KEY));
         let recent_events = self.store.list_events(20, None)?;
         let stale_accounts = self.store.list_stale_accounts()?;
+        let gmail_service_audit = self
+            .store
+            .get_gmail_service_cursor(&self.config().gmail_mailbox)?;
 
         Ok(DashboardResponse {
             service_health: ServiceHealth {
@@ -1282,6 +1293,7 @@ impl Orchestrator {
                 service_ledger: service_ledger_health,
             },
             gmail_enabled: self.gmail.is_some(),
+            gmail_service_audit,
             runway,
             review_count,
             open_todos,

@@ -95,6 +95,13 @@ impl HomeButlerMcp {
         answer(self.orch.sync_gmail().await.map(to_value))
     }
 
+    #[tool(
+        description = "Scan Gmail headers in chunks without LLM calls and backfill discovered contracted services into service-ledger only."
+    )]
+    async fn gmail_services_sync(&self, Parameters(_): Parameters<EmptyArgs>) -> CallToolResult {
+        answer(self.orch.sync_gmail_services().await.map(to_value))
+    }
+
     #[tool(description = "Fetch public market prices for holdings and update money-ledger.")]
     async fn market_prices_sync(&self, Parameters(_): Parameters<EmptyArgs>) -> CallToolResult {
         answer(self.orch.sync_market_prices().await.map(to_value))

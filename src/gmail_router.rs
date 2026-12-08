@@ -1,10 +1,13 @@
 //! Gmail synchronization, attachment intake, email routing, and idempotent re-execution.
 
-use serde::Serialize;
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 
 use crate::{
-    db::{EventWithActions, NewGmailMessageRecord},
+    db::{EventWithActions, GmailServiceCursorUpdate, NewGmailMessageRecord},
     domain::{
         DetectedFileKind, MoneyLedgerAccount, MoneyLedgerTransaction, TargetService,
         build_service_upsert_payload, detect_file_kind, format_yen, parse_date_prefix,
@@ -13,8 +16,10 @@ use crate::{
     email_classifier::{
         ClassificationSource, EmailClassification, classify_deterministic, validate_classification,
     },
-    email_parse::{EmailAttachment, ParsedEmail, parse_rfc822_email},
+    email_parse::{EmailAttachment, ParsedEmail, parse_email_headers, parse_rfc822_email},
     error::Error,
+    gmail::DEFAULT_HEADER_CHUNK_SIZE,
+    gmail_service_audit::extract_service_candidate_from_headers,
     orchestrator::Orchestrator,
 };
 
@@ -29,6 +34,23 @@ pub struct GmailSyncResponse {
     pub deduplicated: usize,
     pub failed: usize,
     pub event_ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GmailServiceAuditResponse {
+    pub enabled: bool,
+    pub service_ledger_enabled: bool,
+    pub event_id: Option<i64>,
+    pub mailbox: String,
+    pub uidvalidity: Option<u32>,
+    pub last_uid: Option<u32>,
+    pub completed: bool,
+    pub scanned_messages: usize,
+    pub chunks_fetched: usize,
+    pub candidate_services: usize,
+    pub registered: usize,
+    pub skipped_duplicate: usize,
+    pub failed: usize,
 }
 
 /// Returns true if a transaction merchant name is empty or generic (eligible for EC receipt enrichment).
@@ -202,6 +224,289 @@ impl Orchestrator {
             deduplicated,
             failed,
             event_ids,
+        })
+    }
+
+    /// Scans Gmail message headers in chunks without invoking any LLM, extracts contracted
+    /// services statically, and registers only missing entries into `service-ledger`.
+    /// Never writes to `money-ledger`, `todo-list`, or `shoebox`, and uses an independent
+    /// resumable cursor separate from `sync_gmail`.
+    ///
+    /// # Errors
+    /// Returns `Error::Downstream` if IMAP header scanning fails (after persisting any
+    /// completed chunk cursors).
+    pub async fn sync_gmail_services(&self) -> Result<GmailServiceAuditResponse, Error> {
+        self.sync_gmail_services_with_chunk_size(DEFAULT_HEADER_CHUNK_SIZE)
+            .await
+    }
+
+    /// Same as [`Self::sync_gmail_services`] with an explicit IMAP `UID FETCH` chunk size.
+    ///
+    /// # Errors
+    /// Returns `Error::Downstream` if IMAP header scanning fails.
+    pub async fn sync_gmail_services_with_chunk_size(
+        &self,
+        chunk_size: usize,
+    ) -> Result<GmailServiceAuditResponse, Error> {
+        let mailbox = self.config().gmail_mailbox.clone();
+        let service_ledger_enabled = self.config().service_ledger_url.is_some();
+        let Some(imap) = self.gmail_fetcher() else {
+            return Ok(disabled_service_audit_response(
+                false,
+                service_ledger_enabled,
+                mailbox,
+            ));
+        };
+        if !service_ledger_enabled {
+            return Ok(disabled_service_audit_response(true, false, mailbox));
+        }
+
+        let prev_cursor = self.store().get_gmail_service_cursor(&mailbox)?;
+        let (last_uv, last_uid) = prev_cursor
+            .as_ref()
+            .map_or((None, 0), |c| (Some(c.uidvalidity), c.last_uid));
+
+        let event_id = self.store().create_event(
+            "gmail_service_audit",
+            "gmail",
+            None,
+            "Gmail サービス棚卸し実行中…",
+            &json!({
+                "mailbox": mailbox,
+                "resumed_from_uid": last_uid,
+            }),
+            "pending",
+        )?;
+
+        let (tx, rx) = mpsc::channel(4);
+        let fetch_fut = imap.stream_headers_since(&mailbox, last_uv, last_uid, chunk_size, tx);
+        let consume_fut = self.consume_gmail_service_chunks(
+            event_id,
+            prev_cursor.as_ref(),
+            last_uv,
+            last_uid,
+            rx,
+        );
+
+        let (fetch_res, consume_res) = tokio::join!(fetch_fut, consume_fut);
+        let stats = consume_res?;
+        self.finalize_gmail_service_audit(event_id, mailbox, stats, fetch_res)
+    }
+
+    async fn consume_gmail_service_chunks(
+        &self,
+        event_id: i64,
+        prev_cursor: Option<&crate::db::GmailServiceCursor>,
+        last_uv: Option<u32>,
+        last_uid: u32,
+        mut rx: mpsc::Receiver<crate::gmail::GmailHeaderChunk>,
+    ) -> Result<ServiceAuditRunStats, Error> {
+        let mut seen_dedup_keys: HashSet<String> = HashSet::new();
+        let mut stats = ServiceAuditRunStats {
+            uidvalidity: last_uv,
+            last_uid,
+            ..ServiceAuditRunStats::default()
+        };
+
+        while let Some(chunk) = rx.recv().await {
+            if stats.uidvalidity != Some(chunk.uidvalidity) {
+                stats.last_uid = 0;
+            }
+            stats.uidvalidity = Some(chunk.uidvalidity);
+            if !chunk.headers.is_empty() {
+                stats.chunks_fetched += 1;
+            }
+
+            for raw_hdr in &chunk.headers {
+                stats.scanned_messages += 1;
+                let parsed = parse_email_headers(
+                    &raw_hdr.raw_headers,
+                    &chunk.mailbox,
+                    chunk.uidvalidity,
+                    raw_hdr.uid,
+                    self.now_utc(),
+                );
+                let Some(candidate) = extract_service_candidate_from_headers(&parsed) else {
+                    continue;
+                };
+                if !seen_dedup_keys.insert(candidate.dedup_key.clone()) {
+                    continue;
+                }
+                stats.candidate_services += 1;
+                self.upsert_audit_candidate(event_id, &candidate, &mut stats)
+                    .await?;
+            }
+
+            stats.last_uid = stats.last_uid.max(chunk.max_uid);
+            stats.completed = chunk.is_last_chunk;
+            self.persist_service_audit_cursor(
+                prev_cursor,
+                &chunk.mailbox,
+                chunk.uidvalidity,
+                &stats,
+            )?;
+        }
+
+        Ok(stats)
+    }
+
+    async fn upsert_audit_candidate(
+        &self,
+        event_id: i64,
+        candidate: &crate::gmail_service_audit::ServiceAuditCandidate,
+        stats: &mut ServiceAuditRunStats,
+    ) -> Result<(), Error> {
+        let source = format_gmail_service_source(&candidate.received_at);
+        let Some(payload) = build_service_upsert_payload(
+            &candidate.service_name,
+            Some(&candidate.website_url),
+            &source,
+        ) else {
+            return Ok(());
+        };
+        let aid = self.store().upsert_action(
+            event_id,
+            &format!("service:audit:{}", candidate.dedup_key),
+            TargetService::ServiceLedger.as_str(),
+            "service_upsert",
+            &payload,
+        )?;
+        match self.clients().service_ledger_upsert(&payload).await {
+            Ok(res) => {
+                self.store().mark_action_succeeded(
+                    aid,
+                    res.remote_id.as_deref(),
+                    Some(&res.response_json),
+                )?;
+                if res.duplicate {
+                    stats.skipped_duplicate += 1;
+                } else {
+                    stats.registered += 1;
+                }
+            }
+            Err(err) => {
+                self.store().mark_action_failed(aid, &err)?;
+                stats.failed += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn persist_service_audit_cursor(
+        &self,
+        prev_cursor: Option<&crate::db::GmailServiceCursor>,
+        mailbox: &str,
+        uidvalidity: u32,
+        stats: &ServiceAuditRunStats,
+    ) -> Result<(), Error> {
+        let (base_scanned, base_reg, base_skip, base_fail) = match prev_cursor {
+            Some(prev)
+                if prev.uidvalidity == uidvalidity
+                    && (!prev.completed || stats.scanned_messages == 0) =>
+            {
+                (
+                    prev.scanned_messages,
+                    prev.registered,
+                    prev.skipped_duplicate,
+                    prev.failed,
+                )
+            }
+            _ => (0, 0, 0, 0),
+        };
+        self.store()
+            .set_gmail_service_cursor(&GmailServiceCursorUpdate {
+                mailbox,
+                uidvalidity,
+                last_uid: stats.last_uid,
+                completed: stats.completed,
+                scanned_messages: base_scanned.saturating_add(stats.scanned_messages),
+                registered: base_reg.saturating_add(stats.registered),
+                skipped_duplicate: base_skip.saturating_add(stats.skipped_duplicate),
+                failed: base_fail.saturating_add(stats.failed),
+            })
+    }
+
+    fn finalize_gmail_service_audit(
+        &self,
+        event_id: i64,
+        mailbox: String,
+        stats: ServiceAuditRunStats,
+        fetch_res: Result<crate::gmail::GmailHeaderScanSummary, String>,
+    ) -> Result<GmailServiceAuditResponse, Error> {
+        let payload = json!({
+            "mailbox": mailbox,
+            "uidvalidity": stats.uidvalidity,
+            "last_uid": stats.last_uid,
+            "completed": stats.completed && fetch_res.is_ok(),
+            "scanned_messages": stats.scanned_messages,
+            "chunks_fetched": stats.chunks_fetched,
+            "candidate_services": stats.candidate_services,
+            "registered": stats.registered,
+            "skipped_duplicate": stats.skipped_duplicate,
+            "failed": stats.failed,
+        });
+        self.store().update_event_payload(event_id, &payload)?;
+
+        if let Err(imap_err) = fetch_res {
+            let aid = self.store().upsert_action(
+                event_id,
+                "gmail:header_scan",
+                "gmail",
+                "imap_header_scan",
+                &json!({"mailbox": mailbox, "last_uid": stats.last_uid}),
+            )?;
+            self.store().mark_action_failed(aid, &imap_err)?;
+            let event_status = if stats.chunks_fetched > 0 {
+                "partial_failure"
+            } else {
+                "failed"
+            };
+            let summary = format!(
+                "Gmail サービス棚卸し中断（走査 {} 件 / 新規登録 {} 件 / 重複スキップ {} 件）",
+                stats.scanned_messages, stats.registered, stats.skipped_duplicate
+            );
+            self.store()
+                .update_event_status(event_id, event_status, Some(&summary))?;
+            return Err(Error::Downstream(imap_err));
+        }
+
+        let event_status = if stats.failed > 0 {
+            if stats.registered + stats.skipped_duplicate > 0 {
+                "partial_failure"
+            } else {
+                "failed"
+            }
+        } else {
+            "succeeded"
+        };
+        let summary = if stats.failed > 0 {
+            format!(
+                "Gmail サービス棚卸し完了（走査 {} 件 / 新規登録 {} 件 / 重複スキップ {} 件 / 失敗 {} 件）",
+                stats.scanned_messages, stats.registered, stats.skipped_duplicate, stats.failed
+            )
+        } else {
+            format!(
+                "Gmail サービス棚卸し完了（走査 {} 件 / 新規登録 {} 件 / 重複スキップ {} 件）",
+                stats.scanned_messages, stats.registered, stats.skipped_duplicate
+            )
+        };
+        self.store()
+            .update_event_status(event_id, event_status, Some(&summary))?;
+
+        Ok(GmailServiceAuditResponse {
+            enabled: true,
+            service_ledger_enabled: true,
+            event_id: Some(event_id),
+            mailbox,
+            uidvalidity: stats.uidvalidity,
+            last_uid: Some(stats.last_uid),
+            completed: stats.completed,
+            scanned_messages: stats.scanned_messages,
+            chunks_fetched: stats.chunks_fetched,
+            candidate_services: stats.candidate_services,
+            registered: stats.registered,
+            skipped_duplicate: stats.skipped_duplicate,
+            failed: stats.failed,
         })
     }
 
@@ -1148,6 +1453,41 @@ impl Orchestrator {
                 Ok(true)
             }
         }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ServiceAuditRunStats {
+    uidvalidity: Option<u32>,
+    last_uid: u32,
+    completed: bool,
+    scanned_messages: usize,
+    chunks_fetched: usize,
+    candidate_services: usize,
+    registered: usize,
+    skipped_duplicate: usize,
+    failed: usize,
+}
+
+fn disabled_service_audit_response(
+    enabled: bool,
+    service_ledger_enabled: bool,
+    mailbox: String,
+) -> GmailServiceAuditResponse {
+    GmailServiceAuditResponse {
+        enabled,
+        service_ledger_enabled,
+        event_id: None,
+        mailbox,
+        uidvalidity: None,
+        last_uid: None,
+        completed: false,
+        scanned_messages: 0,
+        chunks_fetched: 0,
+        candidate_services: 0,
+        registered: 0,
+        skipped_duplicate: 0,
+        failed: 0,
     }
 }
 

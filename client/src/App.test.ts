@@ -17,6 +17,17 @@ const sampleDashboard: DashboardResponse = {
     service_ledger: "ok",
   },
   gmail_enabled: true,
+  gmail_service_audit: {
+    mailbox: "INBOX",
+    uidvalidity: 7001,
+    last_uid: 120,
+    completed: true,
+    scanned_messages: 120,
+    registered: 4,
+    skipped_duplicate: 2,
+    failed: 0,
+    updated_at: "2026-05-10T04:00:00Z",
+  },
   runway: {
     total_bank_cash_yen: 250_000,
     scheduled_bills_yen: 95_000,
@@ -493,6 +504,137 @@ describe("App dashboard and history flows", () => {
     await waitFor(() => {
       expect(screen.getByRole("alert").textContent).toContain(
         "too many files in one upload (max 20)",
+      );
+    });
+  });
+
+  it("runs Gmail service audit from overview and history tabs and shows counts and errors", async () => {
+    let failAudit = false;
+    const dashboardWithAuditEvent: DashboardResponse = {
+      ...sampleDashboard,
+      recent_events: [
+        {
+          id: 5,
+          event_type: "gmail_service_audit",
+          source: "gmail",
+          dedup_key: null,
+          summary:
+            "Gmail サービス棚卸し完了（走査 120 件 / 新規登録 4 件 / 重複スキップ 2 件）",
+          payload_json: {
+            scanned_messages: 120,
+            registered: 4,
+            skipped_duplicate: 2,
+            completed: true,
+          },
+          status: "succeeded",
+          created_at: "2026-05-10T04:00:00Z",
+          updated_at: "2026-05-10T04:00:00Z",
+          actions: [
+            {
+              id: 50,
+              event_id: 5,
+              action_key: "service:audit:example-cloud.jp",
+              target_service: "service_ledger",
+              action_type: "service_upsert",
+              status: "succeeded",
+              remote_id: "56",
+              error_message: null,
+              attempts: 1,
+              created_at: "2026-05-10T04:00:00Z",
+              updated_at: "2026-05-10T04:00:00Z",
+            },
+          ],
+        },
+        ...sampleDashboard.recent_events,
+      ],
+    };
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url === "/api/dashboard") {
+          return new Response(JSON.stringify(dashboardWithAuditEvent), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url === "/api/sync/gmail-services" && init?.method === "POST") {
+          if (failAudit) {
+            return new Response(
+              JSON.stringify({ message: "IMAP connection dropped" }),
+              {
+                status: 502,
+                headers: { "content-type": "application/json" },
+              },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              enabled: true,
+              service_ledger_enabled: true,
+              event_id: 5,
+              mailbox: "INBOX",
+              uidvalidity: 7001,
+              last_uid: 120,
+              completed: true,
+              scanned_messages: 120,
+              chunks_fetched: 2,
+              candidate_services: 6,
+              registered: 4,
+              skipped_duplicate: 2,
+              failed: 0,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      },
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(App);
+
+    await waitFor(() => {
+      expect(screen.getByText("Gmail サービス棚卸し")).toBeTruthy();
+    });
+    expect(screen.getByText("走査 120 件")).toBeTruthy();
+    expect(screen.getByText("新規登録 4 件")).toBeTruthy();
+    expect(screen.getByText("重複スキップ 2 件")).toBeTruthy();
+
+    const auditBtn = screen.getByRole("button", { name: "サービス棚卸し" });
+    await fireEvent.click(auditBtn);
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith("/api/sync/gmail-services", {
+        method: "POST",
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("status").textContent).toContain(
+        "Gmail サービス棚卸し完了",
+      );
+    });
+
+    // Switch to History tab, verify audit event & filter, and verify error banner
+    await fireEvent.click(screen.getByRole("tab", { name: /履歴/ }));
+    expect(await screen.findByText("Gmailサービス棚卸し")).toBeTruthy();
+
+    const typeSelect = screen.getByLabelText("種別") as HTMLSelectElement;
+    await fireEvent.change(typeSelect, { target: { value: "service_audit" } });
+    expect(
+      screen.getByText(
+        /Gmail サービス棚卸し完了（走査 120 件 \/ 新規登録 4 件 \/ 重複スキップ 2 件）/,
+      ),
+    ).toBeTruthy();
+
+    failAudit = true;
+    const historyAuditBtn = screen.getByRole("button", {
+      name: "サービス棚卸し",
+    });
+    await fireEvent.click(historyAuditBtn);
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain(
+        "IMAP connection dropped",
       );
     });
   });

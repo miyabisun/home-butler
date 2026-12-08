@@ -21,6 +21,22 @@ pub struct EmailAttachment {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedEmailHeaders {
+    pub mailbox: String,
+    pub uidvalidity: u32,
+    pub uid: u32,
+    pub message_id: String,
+    pub from_raw: String,
+    pub from_display_name: Option<String>,
+    pub from_email: String,
+    pub from_domain: String,
+    pub subject: String,
+    pub received_at: String,
+    pub has_list_unsubscribe: bool,
+    pub has_list_id: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedEmail {
     pub mailbox: String,
     pub uidvalidity: u32,
@@ -36,6 +52,89 @@ pub struct ParsedEmail {
     pub attachments: Vec<EmailAttachment>,
 }
 
+/// Parses raw RFC 5322 header bytes (e.g. from `BODY.PEEK[HEADER.FIELDS (...)]`)
+/// into normalized `ParsedEmailHeaders` without decoding any body or attachments.
+#[must_use]
+pub fn parse_email_headers(
+    raw_headers: &[u8],
+    mailbox: &str,
+    uidvalidity: u32,
+    uid: u32,
+    fallback_now: OffsetDateTime,
+) -> ParsedEmailHeaders {
+    let (headers_raw, _) = split_headers_and_body(raw_headers);
+    let headers = parse_headers(headers_raw);
+    build_parsed_headers(
+        &headers,
+        raw_headers,
+        mailbox,
+        uidvalidity,
+        uid,
+        fallback_now,
+    )
+}
+
+fn build_parsed_headers(
+    headers: &[(String, String)],
+    raw_fallback_bytes: &[u8],
+    mailbox: &str,
+    uidvalidity: u32,
+    uid: u32,
+    fallback_now: OffsetDateTime,
+) -> ParsedEmailHeaders {
+    let message_id = get_header(headers, "message-id")
+        .map(|s| normalize_message_id(&s))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("sha256:{}", sha256_hex(raw_fallback_bytes)));
+
+    let from_raw = get_header(headers, "from")
+        .map(|s| decode_rfc2047(&s))
+        .unwrap_or_default();
+    let from_display_name = extract_display_name(&from_raw);
+    let (from_email, from_domain) = extract_email_and_domain(&from_raw);
+
+    let subject = get_header(headers, "subject")
+        .map(|s| decode_rfc2047(&s))
+        .unwrap_or_default();
+
+    let received_at = get_header(headers, "date")
+        .and_then(|d| parse_email_date(&d))
+        .unwrap_or_else(|| {
+            fallback_now
+                .format(&Rfc3339)
+                .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
+        });
+
+    let has_list_unsubscribe = get_header(headers, "list-unsubscribe").is_some();
+    let has_list_id = get_header(headers, "list-id").is_some();
+
+    ParsedEmailHeaders {
+        mailbox: mailbox.to_owned(),
+        uidvalidity,
+        uid,
+        message_id,
+        from_raw,
+        from_display_name,
+        from_email,
+        from_domain,
+        subject,
+        received_at,
+        has_list_unsubscribe,
+        has_list_id,
+    }
+}
+
+/// Extracts the display name portion before `<email>` from a decoded `From` header, if present.
+#[must_use]
+pub fn extract_display_name(from: &str) -> Option<String> {
+    let (display, _) = from.split_once('<')?;
+    let cleaned = display.trim().trim_matches('"').trim_matches('\'').trim();
+    if cleaned.is_empty() || cleaned.contains('@') {
+        return None;
+    }
+    Some(cleaned.to_owned())
+}
+
 /// Parses raw RFC 5322 email bytes into a normalized `ParsedEmail`.
 #[must_use]
 pub fn parse_rfc822_email(
@@ -47,30 +146,8 @@ pub fn parse_rfc822_email(
 ) -> ParsedEmail {
     let (headers_raw, body_raw) = split_headers_and_body(raw);
     let headers = parse_headers(headers_raw);
-
-    let message_id = get_header(&headers, "message-id")
-        .map(|s| normalize_message_id(&s))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("sha256:{}", sha256_hex(raw)));
-
-    let from_raw = get_header(&headers, "from")
-        .map(|s| decode_rfc2047(&s))
-        .unwrap_or_default();
-    let (from_email, from_domain) = extract_email_and_domain(&from_raw);
-
-    let subject = get_header(&headers, "subject")
-        .map(|s| decode_rfc2047(&s))
-        .unwrap_or_default();
-
-    let received_at = get_header(&headers, "date")
-        .and_then(|d| parse_email_date(&d))
-        .unwrap_or_else(|| {
-            fallback_now
-                .format(&Rfc3339)
-                .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
-        });
-
-    let has_list_unsubscribe = get_header(&headers, "list-unsubscribe").is_some();
+    let parsed_headers =
+        build_parsed_headers(&headers, raw, mailbox, uidvalidity, uid, fallback_now);
 
     let mut plain_parts = Vec::new();
     let mut html_parts = Vec::new();
@@ -94,16 +171,16 @@ pub fn parse_rfc822_email(
     };
 
     ParsedEmail {
-        mailbox: mailbox.to_owned(),
-        uidvalidity,
-        uid,
-        message_id,
-        from_raw,
-        from_email,
-        from_domain,
-        subject,
-        received_at,
-        has_list_unsubscribe,
+        mailbox: parsed_headers.mailbox,
+        uidvalidity: parsed_headers.uidvalidity,
+        uid: parsed_headers.uid,
+        message_id: parsed_headers.message_id,
+        from_raw: parsed_headers.from_raw,
+        from_email: parsed_headers.from_email,
+        from_domain: parsed_headers.from_domain,
+        subject: parsed_headers.subject,
+        received_at: parsed_headers.received_at,
+        has_list_unsubscribe: parsed_headers.has_list_unsubscribe,
         body_text,
         attachments,
     }

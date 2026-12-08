@@ -6,7 +6,7 @@ use std::{future::Future, pin::Pin, time::Duration};
 use reqwest::{Client, multipart};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use time::{Date, OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
 use crate::{
     config::Config,
@@ -14,6 +14,7 @@ use crate::{
         MoneyLedgerAccount, MoneyLedgerBill, MoneyLedgerHolding, MoneyLedgerImportReport,
         MoneyLedgerTransaction, RunwayReport, ShoeboxDocument, TodoItem,
     },
+    google_calendar::{CalendarEvent, CalendarUpsertRequest, GoogleCalendarClient},
 };
 
 const CHROME_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
@@ -40,13 +41,14 @@ pub struct ShoeboxUploadPart {
 pub struct DownstreamClients {
     http: Client,
     config: Config,
+    google_calendar: Option<GoogleCalendarClient>,
 }
 
 impl DownstreamClients {
     /// Builds HTTP clients from runtime config.
     ///
     /// # Errors
-    /// Returns an error if the underlying TLS/HTTP client cannot be initialized.
+    /// Returns an error if the underlying TLS/HTTP client or Google Calendar credentials fail to initialize.
     pub fn new(config: Config) -> Result<Self, String> {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(10))
@@ -54,12 +56,55 @@ impl DownstreamClients {
             .user_agent(CHROME_USER_AGENT)
             .build()
             .map_err(|e| format!("failed to build HTTP client: {e}"))?;
-        Ok(Self { http, config })
+        let google_calendar = GoogleCalendarClient::from_config(&config, http.clone())?;
+        Ok(Self {
+            http,
+            config,
+            google_calendar,
+        })
     }
 
     #[must_use]
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    #[must_use]
+    pub fn google_calendar_enabled(&self) -> bool {
+        self.google_calendar.is_some()
+    }
+
+    /// Idempotently upserts an all-day event into Google Calendar.
+    ///
+    /// # Errors
+    /// Returns an error if Google Calendar is not configured or the API request fails.
+    pub async fn google_calendar_upsert_event(
+        &self,
+        req: &CalendarUpsertRequest,
+    ) -> Result<CalendarEvent, String> {
+        let cal = self
+            .google_calendar
+            .as_ref()
+            .ok_or_else(|| "GOOGLE_CALENDAR_ID is not configured".to_owned())?;
+        cal.upsert_all_day_event(req).await
+    }
+
+    /// Lists Google Calendar events in `[start_date, end_date_inclusive]`.
+    ///
+    /// # Errors
+    /// Returns an error if Google Calendar is not configured or the API request fails.
+    pub async fn google_calendar_list_events(
+        &self,
+        start_date: Date,
+        end_date_inclusive: Date,
+        tz_offset: UtcOffset,
+    ) -> Result<Vec<CalendarEvent>, String> {
+        let cal = self
+            .google_calendar
+            .as_ref()
+            .ok_or_else(|| "GOOGLE_CALENDAR_ID is not configured".to_owned())?;
+        cal.list_events_in_range(start_date, end_date_inclusive, tz_offset)
+            .await
     }
 
     fn require_url<'a>(opt: Option<&'a str>, name: &str) -> Result<&'a str, String> {

@@ -80,8 +80,9 @@ fn sample_todos_json() -> serde_json::Value {
         {
             "id": "todo-2",
             "title": "水道局 の支払い（¥4,500）",
-            "url": "http://127.0.0.1:5001/?doc=42",
+            "url": "http://127.0.0.1:5001/documents/42",
             "due": "2026-05-31",
+            "remind_at": "2026-05-30T12:00",
             "source": "home-butler",
             "external_key": "shoebox:doc:42",
             "done_at": null,
@@ -121,6 +122,21 @@ fn sample_documents_json() -> serde_json::Value {
             "summary": "口座開設完了のお知らせ",
             "created_at": "2026-05-10T02:00:00Z",
             "updated_at": "2026-05-10T02:00:00Z"
+        },
+        {
+            "id": 99,
+            "source_filename": "mynumber.pdf",
+            "display_name": "マイナンバーカード有効期限通知.pdf",
+            "doc_type": "other",
+            "doc_nature": "procedure",
+            "payment_status": "unknown",
+            "payment_method": "unknown",
+            "due_date": "2026-09-30",
+            "amount": null,
+            "issuer": "市区町村",
+            "summary": "電子証明書の更新手続き",
+            "created_at": "2026-05-10T03:00:00Z",
+            "updated_at": "2026-05-10T03:00:00Z"
         }
     ])
 }
@@ -176,7 +192,7 @@ async fn start_mock_downstream() -> String {
                     Json(json!({
                         "id": "todo-99",
                         "title": "電力会社 の支払い（¥6,200）",
-                        "url": "http://127.0.0.1:5001/?doc=43",
+                        "url": "http://127.0.0.1:5001/documents/43",
                         "due": "2026-05-31",
                         "source": "home-butler",
                         "external_key": "shoebox:doc:43",

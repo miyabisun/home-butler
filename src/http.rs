@@ -1,19 +1,26 @@
 //! HTTP API routes for home-butler.
 
+use std::{convert::Infallible, time::Duration};
+
 use axum::{
     Json, Router,
     extract::{
         DefaultBodyLimit, FromRequest, Multipart, Path, Query, Request, State,
         multipart::MultipartRejection,
     },
-    http::StatusCode,
-    response::IntoResponse,
+    http::{HeaderMap, StatusCode, header},
+    response::{
+        IntoResponse, Response,
+        sse::{Event as SseEvent, KeepAlive, Sse},
+    },
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use tokio_stream::{StreamExt as _, wrappers::BroadcastStream};
 
 use crate::{
+    db::PushNotification,
     domain::{MAX_UPLOAD_BYTES, MAX_UPLOAD_PHOTO_PAGES, NotificationInput, UploadedFilePart},
     error::Error,
     orchestrator::Orchestrator,
@@ -52,23 +59,34 @@ struct HealthResponse {
 struct EventsQuery {
     limit: Option<i64>,
     status: Option<String>,
+    since_seq: Option<i64>,
+    stream: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+struct BriefingQuery {
+    since_seq: Option<i64>,
 }
 
 pub fn api_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(api_health))
         .route("/dashboard", get(get_dashboard))
+        .route("/briefing", get(get_briefing))
+        .route("/briefing/notify", post(notify_briefing))
         .route(
             "/ingest/file",
             post(ingest_file).layer(DefaultBodyLimit::max(MULTIPART_BODY_LIMIT_BYTES)),
         )
         .route("/ingest/notification", post(ingest_notification))
         .route("/reconcile/check", post(reconcile_check))
+        .route("/reminders/check", post(check_reminders))
         .route("/sync/shoebox", post(sync_shoebox))
+        .route("/sync/calendar", post(sync_calendar))
         .route("/sync/gmail", post(sync_gmail))
         .route("/sync/gmail-services", post(sync_gmail_services))
         .route("/sync/market-prices", post(sync_market_prices))
-        .route("/events", get(list_events))
+        .route("/events", get(events_or_sse))
         .route("/events/{id}", get(get_event))
         .route("/events/{id}/retry", post(retry_event))
         .route("/events/{id}/rerun", post(rerun_event))
@@ -189,6 +207,29 @@ async fn sync_shoebox(State(orch): State<AppState>) -> Result<Json<Value>, Error
     Ok(Json(json!(res)))
 }
 
+async fn sync_calendar(State(orch): State<AppState>) -> Result<Json<Value>, Error> {
+    let res = orch.sync_calendar_reminders().await?;
+    Ok(Json(json!(res)))
+}
+
+async fn check_reminders(State(orch): State<AppState>) -> Result<Json<Value>, Error> {
+    let res = orch.check_todo_reminders().await?;
+    Ok(Json(json!(res)))
+}
+
+async fn get_briefing(
+    State(orch): State<AppState>,
+    Query(q): Query<BriefingQuery>,
+) -> Result<Json<Value>, Error> {
+    let res = orch.get_briefing(q.since_seq).await?;
+    Ok(Json(json!(res)))
+}
+
+async fn notify_briefing(State(orch): State<AppState>) -> Result<Json<Value>, Error> {
+    let res = orch.notify_morning_briefing().await?;
+    Ok(Json(json!(res)))
+}
+
 async fn sync_gmail(State(orch): State<AppState>) -> Result<Json<Value>, Error> {
     let res = orch.sync_gmail().await?;
     Ok(Json(json!(res)))
@@ -204,13 +245,73 @@ async fn sync_market_prices(State(orch): State<AppState>) -> Result<Json<Value>,
     Ok(Json(json!(res)))
 }
 
-async fn list_events(
+fn wants_sse(headers: &HeaderMap, query: &EventsQuery) -> bool {
+    if query.stream == Some(true) {
+        return true;
+    }
+    if headers.contains_key("last-event-id") {
+        return true;
+    }
+    headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|accept| accept.to_ascii_lowercase().contains("text/event-stream"))
+}
+
+fn notification_to_sse(notif: &PushNotification) -> SseEvent {
+    let data = serde_json::to_string(notif).unwrap_or_else(|_| "{}".to_owned());
+    SseEvent::default()
+        .id(notif.seq.to_string())
+        .event(notif.kind.clone())
+        .data(data)
+}
+
+async fn events_or_sse(
     State(orch): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<EventsQuery>,
-) -> Result<Json<Value>, Error> {
-    let limit = q.limit.unwrap_or(50);
-    let items = orch.store().list_events(limit, q.status.as_deref())?;
-    Ok(Json(json!(items)))
+) -> Result<Response, Error> {
+    if !wants_sse(&headers, &q) {
+        let limit = q.limit.unwrap_or(50);
+        let items = orch.store().list_events(limit, q.status.as_deref())?;
+        return Ok(Json(json!(items)).into_response());
+    }
+
+    let since_seq = q
+        .since_seq
+        .or_else(|| {
+            headers
+                .get("last-event-id")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<i64>().ok())
+        })
+        .unwrap_or(0);
+
+    // Subscribe before loading backlog so no notification emitted in between is lost.
+    let rx = orch.subscribe_notifications();
+    let backlog = orch.store().list_push_notifications_since(since_seq, 200)?;
+    let max_backlog_seq = backlog.last().map_or(since_seq, |n| n.seq);
+
+    let backlog_stream = tokio_stream::iter(
+        backlog
+            .into_iter()
+            .map(|n| Ok::<SseEvent, Infallible>(notification_to_sse(&n))),
+    );
+    let live_stream = BroadcastStream::new(rx).filter_map(move |item| match item {
+        Ok(n) if n.seq > max_backlog_seq => {
+            Some(Ok::<SseEvent, Infallible>(notification_to_sse(&n)))
+        }
+        _ => None,
+    });
+    let combined = backlog_stream.chain(live_stream);
+
+    Ok(Sse::new(combined)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keep-alive"),
+        )
+        .into_response())
 }
 
 async fn get_event(

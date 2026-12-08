@@ -14,7 +14,21 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{domain::StaleAccount, error::Error};
 
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PushNotification {
+    pub seq: i64,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dedup_key: Option<String>,
+    pub title: String,
+    pub body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub payload_json: Value,
+    pub created_at: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GmailCursor {
@@ -791,6 +805,112 @@ impl Store {
             .optional()?;
         Ok(row)
     }
+
+    /// Returns true if a push notification with `dedup_key` has already been recorded.
+    ///
+    /// # Errors
+    /// Returns a DB error on failure.
+    pub fn has_push_notification_dedup_key(&self, dedup_key: &str) -> Result<bool, Error> {
+        let conn = self.lock();
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT seq FROM push_notifications WHERE dedup_key = ?1",
+                params![dedup_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Inserts a push notification with a monotonically increasing `seq`.
+    /// When `dedup_key` is `Some` and already exists, returns `Ok(None)` without inserting.
+    ///
+    /// # Errors
+    /// Returns a DB error on failure.
+    pub fn insert_push_notification(
+        &self,
+        kind: &str,
+        dedup_key: Option<&str>,
+        title: &str,
+        body: &str,
+        url: Option<&str>,
+        payload: &Value,
+    ) -> Result<Option<PushNotification>, Error> {
+        let now = now_iso();
+        let payload_str = serde_json::to_string(payload)
+            .map_err(|e| Error::Internal(format!("serialize push notification payload: {e}")))?;
+        let conn = self.lock();
+        let changed = conn.execute(
+            "INSERT OR IGNORE INTO push_notifications
+             (kind, dedup_key, title, body, url, payload_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![kind, dedup_key, title, body, url, payload_str, now],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let seq = conn.last_insert_rowid();
+        Ok(Some(PushNotification {
+            seq,
+            kind: kind.to_owned(),
+            dedup_key: dedup_key.map(str::to_owned),
+            title: title.to_owned(),
+            body: body.to_owned(),
+            url: url.map(str::to_owned),
+            payload_json: payload.clone(),
+            created_at: now,
+        }))
+    }
+
+    /// Lists push notifications with `seq > since_seq` in ascending `seq` order.
+    ///
+    /// # Errors
+    /// Returns a DB error on failure.
+    pub fn list_push_notifications_since(
+        &self,
+        since_seq: i64,
+        limit: i64,
+    ) -> Result<Vec<PushNotification>, Error> {
+        let conn = self.lock();
+        let limit = limit.clamp(1, 200);
+        let mut stmt = conn.prepare(
+            "SELECT seq, kind, dedup_key, title, body, url, payload_json, created_at
+             FROM push_notifications
+             WHERE seq > ?1
+             ORDER BY seq ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![since_seq, limit], |r| {
+                let payload_raw: String = r.get(6)?;
+                Ok(PushNotification {
+                    seq: r.get(0)?,
+                    kind: r.get(1)?,
+                    dedup_key: r.get(2)?,
+                    title: r.get(3)?,
+                    body: r.get(4)?,
+                    url: r.get(5)?,
+                    payload_json: serde_json::from_str(&payload_raw).unwrap_or(Value::Null),
+                    created_at: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Returns the highest persisted push notification `seq`, or `0` if none exist.
+    ///
+    /// # Errors
+    /// Returns a DB error on failure.
+    pub fn latest_push_notification_seq(&self) -> Result<i64, Error> {
+        let conn = self.lock();
+        let seq: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM push_notifications",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(seq)
+    }
 }
 
 fn configure_connection(conn: &Connection) -> Result<(), Error> {
@@ -818,6 +938,9 @@ fn migrate(conn: &Connection) -> Result<(), Error> {
     }
     if version < 3 {
         migrate_v3(conn)?;
+    }
+    if version < 4 {
+        migrate_v4(conn)?;
     }
     Ok(())
 }
@@ -936,6 +1059,25 @@ fn migrate_v3(conn: &Connection) -> Result<(), Error> {
         );
 
         PRAGMA user_version = 3;",
+    )?;
+    Ok(())
+}
+
+fn migrate_v4(conn: &Connection) -> Result<(), Error> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS push_notifications (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind TEXT NOT NULL,
+            dedup_key TEXT UNIQUE,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            url TEXT,
+            payload_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_push_notifications_kind ON push_notifications(kind);
+
+        PRAGMA user_version = 4;",
     )?;
     Ok(())
 }

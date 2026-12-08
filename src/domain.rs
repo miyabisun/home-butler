@@ -6,7 +6,9 @@ use rmcp::schemars;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use time::{Date, OffsetDateTime, format_description::well_known::Rfc3339};
+use time::{
+    Date, OffsetDateTime, PrimitiveDateTime, UtcOffset, format_description::well_known::Rfc3339,
+};
 
 pub const MONEYTREE_SYNC_EXTERNAL_KEY: &str = "home-butler:moneytree-sync";
 pub const HOME_BUTLER_SOURCE: &str = "home-butler";
@@ -455,6 +457,8 @@ pub struct TodoItem {
     #[serde(default)]
     pub due: Option<String>,
     #[serde(default)]
+    pub remind_at: Option<String>,
+    #[serde(default)]
     pub source: Option<String>,
     #[serde(default)]
     pub external_key: Option<String>,
@@ -652,6 +656,7 @@ pub enum TargetService {
     Shoebox,
     ServiceLedger,
     MarketData,
+    GoogleCalendar,
 }
 
 impl TargetService {
@@ -663,6 +668,7 @@ impl TargetService {
             Self::Shoebox => "shoebox",
             Self::ServiceLedger => "service_ledger",
             Self::MarketData => "market_data",
+            Self::GoogleCalendar => "google_calendar",
         }
     }
 }
@@ -845,11 +851,82 @@ pub struct PlannedAction {
     pub request_json: Value,
 }
 
-/// Plans idempotent downstream actions for a single Shoebox document.
+/// Formats a user-facing `shoebox` document link (`<base>/documents/<id>`).
+#[must_use]
+pub fn shoebox_document_url(base_url: &str, doc_id: i64) -> String {
+    format!("{}/documents/{doc_id}", base_url.trim_end_matches('/'))
+}
+
+/// Returns true when `due` is strictly more than `lead_days` after `today`.
+#[must_use]
+pub fn is_future_beyond_lead_days(due: Date, today: Date, lead_days: i64) -> bool {
+    (due - today).whole_days() > lead_days
+}
+
+/// Parses a `todo-list` `remind_at` value (`YYYY-MM-DDTHH:MM`) in the given local timezone offset.
+#[must_use]
+pub fn parse_local_remind_at(raw: &str, tz_offset: UtcOffset) -> Option<OffsetDateTime> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 16 {
+        return None;
+    }
+    let format = time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]");
+    let pdt = PrimitiveDateTime::parse(trimmed, format).ok()?;
+    Some(pdt.assume_offset(tz_offset))
+}
+
+/// Returns `Some(remind_at)` when an open `ToDo` has a valid `remind_at <= now` in `tz_offset`.
+/// Completed `ToDo` items (`done_at.is_some()`) and future timestamps return `None`.
+#[must_use]
+pub fn is_todo_remind_due(
+    todo: &TodoItem,
+    now: OffsetDateTime,
+    tz_offset: UtcOffset,
+) -> Option<String> {
+    if todo.done_at.is_some() {
+        return None;
+    }
+    let raw = todo.remind_at.as_deref()?.trim();
+    let remind_dt = parse_local_remind_at(raw, tz_offset)?;
+    if remind_dt <= now {
+        Some(raw.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Calendar routing horizon parameters for deciding immediate `ToDo` vs. future calendar-only scheduling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CalendarHorizon {
+    pub today: Date,
+    pub lead_days: i64,
+    pub calendar_enabled: bool,
+}
+
+/// Plans idempotent downstream actions for a single Shoebox document (using current UTC date and calendar disabled).
 #[must_use]
 pub fn plan_shoebox_document_actions(
     doc: &ShoeboxDocument,
     shoebox_base_url: &str,
+) -> Vec<PlannedAction> {
+    plan_shoebox_document_actions_at(
+        doc,
+        shoebox_base_url,
+        CalendarHorizon {
+            today: OffsetDateTime::now_utc().date(),
+            lead_days: 7,
+            calendar_enabled: false,
+        },
+    )
+}
+
+/// Plans idempotent downstream actions for a single Shoebox document with explicit date, lead days,
+/// and Google Calendar availability.
+#[must_use]
+pub fn plan_shoebox_document_actions_at(
+    doc: &ShoeboxDocument,
+    shoebox_public_base_url: &str,
+    horizon: CalendarHorizon,
 ) -> Vec<PlannedAction> {
     let ext_key = format!("shoebox:doc:{}", doc.id);
     let mut actions = Vec::new();
@@ -874,68 +951,32 @@ pub fn plan_shoebox_document_actions(
         return actions;
     }
 
-    let view_url = format!("{}/?doc={}", shoebox_base_url.trim_end_matches('/'), doc.id);
+    let view_url = shoebox_document_url(shoebox_public_base_url, doc.id);
     let label = doc.label();
-    let valid_due = doc
-        .due_date
-        .as_deref()
-        .filter(|d| parse_date_prefix(d).is_some())
-        .map(|d| d[..10].to_owned());
+    let valid_due_date = doc.due_date.as_deref().and_then(parse_date_prefix);
+    let valid_due = valid_due_date.map(|d| d.to_string());
     let positive_amount = doc.amount.filter(|&a| a > 0);
 
     if doc.doc_nature.eq_ignore_ascii_case("payment_request") {
-        let title = match positive_amount {
-            Some(amt) => format!("{label} の支払い（¥{}）", format_yen(amt)),
-            None => format!("{label} の支払い"),
-        };
-        let mut body_parts = Vec::new();
-        if let Some(summary) = doc
-            .summary
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            body_parts.push(summary.to_owned());
-        }
-        body_parts.push(format!("書類ID: {}", doc.id));
-
-        // Intentionally omit `done` so already-completed ToDos remain completed.
-        let mut todo_payload = json!({
-            "title": title,
-            "external_key": ext_key,
-            "source": HOME_BUTLER_SOURCE,
-            "url": view_url,
-            "body": body_parts.join("\n"),
-        });
-        if let Some(ref due) = valid_due {
-            todo_payload["due"] = json!(due);
-        }
-
-        actions.push(PlannedAction {
-            action_key: format!("todo:upsert:{ext_key}"),
-            target_service: TargetService::TodoList,
-            action_type: "todo_upsert".to_owned(),
-            request_json: todo_payload,
-        });
-
-        if let (Some(amt), Some(due)) = (positive_amount, valid_due.as_ref()) {
-            let bill_payload = json!({
-                "title": format!("{label} 支払い"),
-                "issuer": label,
-                "payment_method": "manual_payment",
-                "due_date": due,
-                "amount_yen": amt,
-                "source": "shoebox",
-                "external_key": ext_key,
-                "evidence_url": view_url,
-            });
-            actions.push(PlannedAction {
-                action_key: format!("bill:upsert:{ext_key}:manual"),
-                target_service: TargetService::MoneyLedger,
-                action_type: "bill_upsert".to_owned(),
-                request_json: bill_payload,
-            });
-        }
+        plan_payment_request_actions(
+            &mut actions,
+            doc,
+            &ext_key,
+            &label,
+            &view_url,
+            valid_due.as_deref(),
+            positive_amount,
+        );
+    } else if doc.doc_nature.eq_ignore_ascii_case("procedure") {
+        plan_procedure_document_actions(
+            &mut actions,
+            doc,
+            &ext_key,
+            &label,
+            &view_url,
+            valid_due_date,
+            horizon,
+        );
     } else if doc.payment_method.eq_ignore_ascii_case("auto_debit")
         && let (Some(amt), Some(due)) = (positive_amount, valid_due.as_ref())
     {
@@ -954,6 +995,212 @@ pub fn plan_shoebox_document_actions(
             target_service: TargetService::MoneyLedger,
             action_type: "bill_upsert".to_owned(),
             request_json: bill_payload,
+        });
+    }
+
+    actions
+}
+
+fn plan_payment_request_actions(
+    actions: &mut Vec<PlannedAction>,
+    doc: &ShoeboxDocument,
+    ext_key: &str,
+    label: &str,
+    view_url: &str,
+    valid_due: Option<&str>,
+    positive_amount: Option<i64>,
+) {
+    let title = match positive_amount {
+        Some(amt) => format!("{label} の支払い（¥{}）", format_yen(amt)),
+        None => format!("{label} の支払い"),
+    };
+    let mut body_parts = Vec::new();
+    if let Some(summary) = doc
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body_parts.push(summary.to_owned());
+    }
+    body_parts.push(format!("書類ID: {}", doc.id));
+
+    // Intentionally omit `done` so already-completed ToDos remain completed.
+    let mut todo_payload = json!({
+        "title": title,
+        "external_key": ext_key,
+        "source": HOME_BUTLER_SOURCE,
+        "url": view_url,
+        "body": body_parts.join("\n"),
+    });
+    if let Some(due) = valid_due {
+        todo_payload["due"] = json!(due);
+    }
+
+    actions.push(PlannedAction {
+        action_key: format!("todo:upsert:{ext_key}"),
+        target_service: TargetService::TodoList,
+        action_type: "todo_upsert".to_owned(),
+        request_json: todo_payload,
+    });
+
+    if let (Some(amt), Some(due)) = (positive_amount, valid_due) {
+        let bill_payload = json!({
+            "title": format!("{label} 支払い"),
+            "issuer": label,
+            "payment_method": "manual_payment",
+            "due_date": due,
+            "amount_yen": amt,
+            "source": "shoebox",
+            "external_key": ext_key,
+            "evidence_url": view_url,
+        });
+        actions.push(PlannedAction {
+            action_key: format!("bill:upsert:{ext_key}:manual"),
+            target_service: TargetService::MoneyLedger,
+            action_type: "bill_upsert".to_owned(),
+            request_json: bill_payload,
+        });
+    }
+}
+
+fn plan_procedure_document_actions(
+    actions: &mut Vec<PlannedAction>,
+    doc: &ShoeboxDocument,
+    ext_key: &str,
+    label: &str,
+    view_url: &str,
+    valid_due_date: Option<Date>,
+    horizon: CalendarHorizon,
+) {
+    let title = derive_procedure_title(doc, label);
+    let mut body_parts = Vec::new();
+    if let Some(summary) = doc
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body_parts.push(summary.to_owned());
+    }
+    body_parts.push(format!("書類ID: {}", doc.id));
+    body_parts.push(format!("書類リンク: {view_url}"));
+    let body = body_parts.join("\n");
+
+    let valid_due = valid_due_date.map(|d| d.to_string());
+    let defer_to_calendar_only = valid_due_date
+        .is_some_and(|d| is_future_beyond_lead_days(d, horizon.today, horizon.lead_days))
+        && horizon.calendar_enabled;
+
+    if let Some(ref due) = valid_due
+        && horizon.calendar_enabled
+    {
+        actions.push(PlannedAction {
+            action_key: format!("calendar:upsert:{ext_key}"),
+            target_service: TargetService::GoogleCalendar,
+            action_type: "calendar_upsert".to_owned(),
+            request_json: json!({
+                "home_butler_key": ext_key,
+                "summary": title,
+                "description": body,
+                "date": due,
+                "source": "shoebox",
+                "url": view_url,
+            }),
+        });
+    }
+
+    if !defer_to_calendar_only {
+        let mut todo_payload = json!({
+            "title": title,
+            "external_key": ext_key,
+            "source": HOME_BUTLER_SOURCE,
+            "url": view_url,
+            "body": body,
+        });
+        if let Some(ref due) = valid_due {
+            todo_payload["due"] = json!(due);
+        }
+        actions.push(PlannedAction {
+            action_key: format!("todo:upsert:{ext_key}"),
+            target_service: TargetService::TodoList,
+            action_type: "todo_upsert".to_owned(),
+            request_json: todo_payload,
+        });
+    }
+}
+
+fn derive_procedure_title(doc: &ShoeboxDocument, label: &str) -> String {
+    if let Some(dn) = doc
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let stem = strip_document_extension(dn).trim();
+        if !stem.is_empty() && !stem.eq_ignore_ascii_case(label) {
+            return format!("{label}（{stem}）");
+        }
+    }
+    format!("{label} の手続き")
+}
+
+/// Plans downstream actions (Google Calendar and/or `todo-list`) for a Gmail `ImportantNotice`.
+#[must_use]
+pub fn plan_important_notice_actions(
+    ext_key: &str,
+    title: &str,
+    due_date: Option<&str>,
+    url: Option<&str>,
+    summary: &str,
+    horizon: CalendarHorizon,
+) -> Vec<PlannedAction> {
+    let mut actions = Vec::new();
+    let valid_due_date = due_date.and_then(parse_date_prefix);
+    let valid_due = valid_due_date.map(|d| d.to_string());
+    let defer_to_calendar_only = valid_due_date
+        .is_some_and(|d| is_future_beyond_lead_days(d, horizon.today, horizon.lead_days))
+        && horizon.calendar_enabled;
+
+    if let Some(ref due) = valid_due
+        && horizon.calendar_enabled
+    {
+        let mut cal_payload = json!({
+            "home_butler_key": ext_key,
+            "summary": title,
+            "description": summary,
+            "date": due,
+            "source": "gmail",
+        });
+        if let Some(link) = url {
+            cal_payload["url"] = json!(link);
+        }
+        actions.push(PlannedAction {
+            action_key: format!("calendar:upsert:{ext_key}"),
+            target_service: TargetService::GoogleCalendar,
+            action_type: "calendar_upsert".to_owned(),
+            request_json: cal_payload,
+        });
+    }
+
+    if !defer_to_calendar_only {
+        let mut todo_payload = json!({
+            "title": title,
+            "external_key": ext_key,
+            "source": "gmail",
+            "body": summary,
+        });
+        if let Some(ref due) = valid_due {
+            todo_payload["due"] = json!(due);
+        }
+        if let Some(link) = url {
+            todo_payload["url"] = json!(link);
+        }
+        actions.push(PlannedAction {
+            action_key: format!("todo:upsert:{ext_key}"),
+            target_service: TargetService::TodoList,
+            action_type: "todo_upsert".to_owned(),
+            request_json: todo_payload,
         });
     }
 
@@ -1585,6 +1832,163 @@ mod tests {
         assert!(
             !is_amount_unknown_bank_notification(&known),
             "notification with explicit yen amount should not flag stale_balance"
+        );
+    }
+
+    #[test]
+    fn procedure_document_routes_future_to_calendar_only_and_imminent_to_both() {
+        let today = parse_date_prefix("2026-06-01").expect("today");
+        let base_doc = ShoeboxDocument {
+            id: 99,
+            source_filename: "mynumber.pdf".to_owned(),
+            display_name: Some("マイナンバーカード有効期限通知.pdf".to_owned()),
+            doc_type: "other".to_owned(),
+            doc_nature: "procedure".to_owned(),
+            payment_status: "unknown".to_owned(),
+            payment_method: "unknown".to_owned(),
+            due_date: Some("2026-09-30".to_owned()),
+            amount: None,
+            issuer: Some("市区町村".to_owned()),
+            summary: Some("電子証明書の更新手続き".to_owned()),
+            created_at: "2026-06-01T00:00:00Z".to_owned(),
+            updated_at: None,
+        };
+
+        let horizon = CalendarHorizon {
+            today,
+            lead_days: 7,
+            calendar_enabled: true,
+        };
+
+        // > 7 days ahead with calendar enabled -> calendar ONLY, no todo-list
+        let far_actions =
+            plan_shoebox_document_actions_at(&base_doc, "http://homeserver:5001", horizon);
+        assert_eq!(
+            far_actions.len(),
+            1,
+            "future procedure (>7d) must only emit calendar_upsert"
+        );
+        assert_eq!(
+            far_actions[0].target_service,
+            TargetService::GoogleCalendar,
+            "must target google_calendar"
+        );
+        assert_eq!(
+            far_actions[0].request_json["url"], "http://homeserver:5001/documents/99",
+            "document link must use /documents/<id>"
+        );
+        assert_eq!(
+            far_actions[0].request_json["home_butler_key"], "shoebox:doc:99",
+            "home_butler_key must match source key"
+        );
+
+        // <= 7 days ahead with calendar enabled -> calendar AND todo-list
+        let near_doc = ShoeboxDocument {
+            due_date: Some("2026-06-08".to_owned()),
+            ..base_doc.clone()
+        };
+        let near_actions =
+            plan_shoebox_document_actions_at(&near_doc, "http://homeserver:5001", horizon);
+        assert_eq!(
+            near_actions.len(),
+            2,
+            "imminent procedure (<=7d) must emit both calendar_upsert and todo_upsert"
+        );
+        assert_eq!(near_actions[0].action_type, "calendar_upsert");
+        assert_eq!(near_actions[1].action_type, "todo_upsert");
+        assert_eq!(
+            near_actions[1].request_json["url"], "http://homeserver:5001/documents/99",
+            "todo url must use /documents/<id>"
+        );
+
+        // No due date -> immediate todo-list only
+        let nodue_doc = ShoeboxDocument {
+            due_date: None,
+            ..base_doc
+        };
+        let nodue_actions =
+            plan_shoebox_document_actions_at(&nodue_doc, "http://homeserver:5001", horizon);
+        assert_eq!(
+            nodue_actions.len(),
+            1,
+            "procedure without due_date must emit todo_upsert immediately"
+        );
+        assert_eq!(nodue_actions[0].action_type, "todo_upsert");
+    }
+
+    #[test]
+    fn important_notice_routes_future_to_calendar_only() {
+        let horizon = CalendarHorizon {
+            today: parse_date_prefix("2026-06-01").expect("today"),
+            lead_days: 7,
+            calendar_enabled: true,
+        };
+        let far = plan_important_notice_actions(
+            "gmail:msg:abc",
+            "保険満期更新手続き",
+            Some("2026-10-01"),
+            Some("https://ins.example.com/renew"),
+            "満期更新のご案内",
+            horizon,
+        );
+        assert_eq!(far.len(), 1, "far notice should only create calendar event");
+        assert_eq!(far[0].action_type, "calendar_upsert");
+
+        let near = plan_important_notice_actions(
+            "gmail:msg:def",
+            "口座更新手続き",
+            Some("2026-06-05"),
+            None,
+            "5日までに手続きしてください",
+            horizon,
+        );
+        assert_eq!(
+            near.len(),
+            2,
+            "near notice should create calendar event and todo"
+        );
+        assert_eq!(near[0].action_type, "calendar_upsert");
+        assert_eq!(near[1].action_type, "todo_upsert");
+    }
+
+    #[test]
+    fn is_todo_remind_due_respects_timezone_and_done_status() {
+        let jst = UtcOffset::from_hms(9, 0, 0).expect("jst");
+        // 2026-12-09T12:00+09:00 == 2026-12-09T03:00:00Z
+        let now_before =
+            OffsetDateTime::parse("2026-12-09T02:59:00Z", &Rfc3339).expect("now_before");
+        let now_exact = OffsetDateTime::parse("2026-12-09T03:00:00Z", &Rfc3339).expect("now_exact");
+
+        let open_todo = TodoItem {
+            id: "t-1".to_owned(),
+            title: "電話する".to_owned(),
+            url: None,
+            due: Some("2026-12-09".to_owned()),
+            remind_at: Some("2026-12-09T12:00".to_owned()),
+            source: None,
+            external_key: None,
+            done_at: None,
+            body: String::new(),
+        };
+        assert_eq!(
+            is_todo_remind_due(&open_todo, now_before, jst),
+            None,
+            "future remind_at must not fire"
+        );
+        assert_eq!(
+            is_todo_remind_due(&open_todo, now_exact, jst).as_deref(),
+            Some("2026-12-09T12:00"),
+            "exact JST remind_at must fire"
+        );
+
+        let done_todo = TodoItem {
+            done_at: Some("2026-12-09T01:00:00Z".to_owned()),
+            ..open_todo
+        };
+        assert_eq!(
+            is_todo_remind_due(&done_todo, now_exact, jst),
+            None,
+            "completed todo must not fire remind_at"
         );
     }
 }

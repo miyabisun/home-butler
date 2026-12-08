@@ -11,7 +11,8 @@ use crate::{
     domain::{
         DetectedFileKind, MoneyLedgerAccount, MoneyLedgerTransaction, TargetService,
         build_service_upsert_payload, detect_file_kind, format_yen, parse_date_prefix,
-        plan_shoebox_document_actions, sha256_hex,
+        plan_important_notice_actions, plan_shoebox_document_actions_at, sha256_hex,
+        shoebox_document_url,
     },
     email_classifier::{
         ClassificationSource, EmailClassification, classify_deterministic, validate_classification,
@@ -735,14 +736,13 @@ impl Orchestrator {
                             Some(&doc.id.to_string()),
                             Some(&doc_val),
                         )?;
-                        let shoebox_base = self
-                            .config()
-                            .shoebox_url
-                            .as_deref()
-                            .unwrap_or("http://localhost:5001");
-                        let doc_url =
-                            format!("{}/?doc={}", shoebox_base.trim_end_matches('/'), doc.id);
-                        let planned = plan_shoebox_document_actions(&doc, shoebox_base);
+                        let shoebox_public_base = self.config().shoebox_public_base_url();
+                        let doc_url = shoebox_document_url(shoebox_public_base, doc.id);
+                        let planned = plan_shoebox_document_actions_at(
+                            &doc,
+                            shoebox_public_base,
+                            self.calendar_horizon(),
+                        );
                         let (_, fail_cnt) =
                             self.execute_planned_actions_pub(event_id, &planned).await?;
                         Ok((Some(doc_url), fail_cnt > 0))
@@ -1327,36 +1327,27 @@ impl Orchestrator {
         else {
             return Ok((String::new(), false));
         };
-        let mut payload = json!({
-            "title": title,
-            "external_key": ext_key,
-            "source": "gmail",
-            "body": summary,
-        });
-        if let Some(due) = due_date {
-            payload["due"] = json!(due);
-        }
-        if let Some(link) = evidence_url.or(url.as_deref()) {
-            payload["url"] = json!(link);
-        }
-        let aid = self.store().upsert_action(
-            event_id,
-            &format!("todo:upsert:{ext_key}"),
-            TargetService::TodoList.as_str(),
-            "todo_upsert",
-            &payload,
-        )?;
-        match self.clients().todo_list_upsert(&payload).await {
-            Ok(todo) => {
-                let val = serde_json::to_value(&todo).unwrap_or(Value::Null);
-                self.store()
-                    .mark_action_succeeded(aid, Some(&todo.id), Some(&val))?;
-                Ok((format!("重要連絡 ToDo 登録: {title}"), false))
-            }
-            Err(err) => {
-                self.store().mark_action_failed(aid, &err)?;
+        let link = evidence_url.or(url.as_deref());
+        let planned = plan_important_notice_actions(
+            ext_key,
+            title,
+            due_date.as_deref(),
+            link,
+            summary,
+            self.calendar_horizon(),
+        );
+        let (_, failed) = self.execute_planned_actions_pub(event_id, &planned).await?;
+        let calendar_only = planned.len() == 1 && planned[0].action_type == "calendar_upsert";
+        if failed > 0 {
+            if calendar_only {
+                Ok((format!("重要連絡 カレンダー登録失敗: {title}"), true))
+            } else {
                 Ok((format!("重要連絡 ToDo 登録失敗: {title}"), true))
             }
+        } else if calendar_only {
+            Ok((format!("重要連絡 カレンダー登録: {title}"), false))
+        } else {
+            Ok((format!("重要連絡 ToDo 登録: {title}"), false))
         }
     }
 

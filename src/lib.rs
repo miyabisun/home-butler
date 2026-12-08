@@ -10,6 +10,7 @@ pub mod error;
 pub mod gmail;
 pub mod gmail_router;
 pub mod gmail_service_audit;
+pub mod google_calendar;
 pub mod http;
 pub mod mcp;
 pub mod orchestrator;
@@ -58,8 +59,27 @@ pub fn spawn_background_workers(orch: Orchestrator) {
             {
                 warn!(error = %err, "scheduled shoebox sync failed");
             }
+            if poll_orch.config().google_calendar_enabled()
+                && let Err(err) = poll_orch.sync_calendar_reminders().await
+            {
+                warn!(error = %err, "scheduled google calendar sync failed");
+            }
         }
     });
+
+    if orch.config().todo_list_url.is_some() {
+        let remind_orch = orch.clone();
+        let remind_interval = remind_orch.config().remind_poll_interval;
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(remind_interval);
+            loop {
+                ticker.tick().await;
+                if let Err(err) = remind_orch.check_todo_reminders().await {
+                    warn!(error = %err, "scheduled todo remind_at check failed");
+                }
+            }
+        });
+    }
 
     let market_orch = orch.clone();
     let market_interval = market_orch.config().market_sync_interval;

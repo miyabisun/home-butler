@@ -407,6 +407,9 @@
               {#if todo.due}
                 <span>期限: {todo.due}</span>
               {/if}
+              {#if todo.remind_at}
+                <span>通知: {todo.remind_at.replace("T", " ")}</span>
+              {/if}
               {#if todo.source}
                 <span>{todo.source}</span>
               {/if}

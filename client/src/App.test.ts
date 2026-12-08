@@ -638,4 +638,118 @@ describe("App dashboard and history flows", () => {
       );
     });
   });
+
+  it("renders procedure docs, remind_at timestamps, and calendar/reminder history events", async () => {
+    const dashboardWithCalendar: DashboardResponse = {
+      ...sampleDashboard,
+      service_health: {
+        ...sampleDashboard.service_health,
+        google_calendar: "ok",
+      },
+      calendar_enabled: true,
+      open_todos: [
+        {
+          id: "todo-remind",
+          title: "市役所へ電話する",
+          url: "http://homeserver:5001/documents/99",
+          due: "2026-12-09",
+          remind_at: "2026-12-09T12:00",
+          source: "home-butler",
+          external_key: "shoebox:doc:99",
+          done_at: null,
+          body: "",
+        },
+      ],
+      recent_documents: [
+        {
+          id: 99,
+          source_filename: "mynumber.pdf",
+          display_name: "マイナンバーカード有効期限通知.pdf",
+          doc_type: "other",
+          doc_nature: "procedure",
+          payment_status: "unknown",
+          payment_method: "unknown",
+          due_date: "2026-09-30",
+          amount: null,
+          issuer: "市区町村",
+          summary: "電子証明書の更新手続き",
+          created_at: "2026-06-01T00:00:00Z",
+          updated_at: "2026-06-01T00:00:00Z",
+        },
+      ],
+      recent_events: [
+        {
+          id: 101,
+          event_type: "calendar_sync",
+          source: "home-butler",
+          dedup_key: null,
+          summary:
+            "カレンダー期限巡回完了（対象 1 件 / ToDo投入 1 件 / 通知 1 件 / 失敗 0 件）",
+          status: "succeeded",
+          created_at: "2026-09-23T00:00:00Z",
+          updated_at: "2026-09-23T00:00:00Z",
+          actions: [
+            {
+              id: 201,
+              event_id: 101,
+              action_key: "calendar:upsert:shoebox:doc:99",
+              target_service: "google_calendar",
+              action_type: "calendar_upsert",
+              status: "succeeded",
+              remote_id: "gcal-evt-1",
+              error_message: null,
+              attempts: 1,
+              created_at: "2026-09-23T00:00:00Z",
+              updated_at: "2026-09-23T00:00:00Z",
+            },
+          ],
+        },
+        {
+          id: 102,
+          event_type: "todo_reminder",
+          source: "home-butler",
+          dedup_key: null,
+          summary: "ToDo 時刻リマインド送信（1 件）",
+          status: "succeeded",
+          created_at: "2026-12-09T03:00:00Z",
+          updated_at: "2026-12-09T03:00:00Z",
+          actions: [],
+        },
+        {
+          id: 103,
+          event_type: "morning_briefing",
+          source: "home-butler",
+          dedup_key: null,
+          summary: "おはようブリーフィング（未完了 ToDo 1 件）",
+          status: "succeeded",
+          created_at: "2026-12-09T22:00:00Z",
+          updated_at: "2026-12-09T22:00:00Z",
+          actions: [],
+        },
+      ],
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify(dashboardWithCalendar), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+      ),
+    );
+
+    render(App);
+
+    expect(await screen.findByText("市役所へ電話する")).toBeTruthy();
+    expect(screen.getByText("通知: 2026-12-09 12:00")).toBeTruthy();
+    expect(screen.getByText("手続き")).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole("tab", { name: /履歴/ }));
+    expect(await screen.findByText("カレンダー同期")).toBeTruthy();
+    expect(screen.getByText("リマインド通知")).toBeTruthy();
+    expect(screen.getByText("朝ブリーフィング")).toBeTruthy();
+    expect(screen.getByText("Google カレンダー / カレンダー登録")).toBeTruthy();
+  });
 });

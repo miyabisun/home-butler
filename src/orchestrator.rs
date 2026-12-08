@@ -9,22 +9,25 @@ use std::{
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use time::{Date, Duration, OffsetDateTime, format_description::well_known::Rfc3339};
+use tokio::sync::broadcast;
 
 use crate::{
     clients::{DownstreamClients, MarketQuoteProvider, ShoeboxUploadPart},
     config::Config,
-    db::{EventAction, EventWithActions, GmailServiceCursor, Store},
+    db::{EventAction, EventWithActions, GmailServiceCursor, PushNotification, Store},
     domain::{
-        DetectedFileKind, HOME_BUTLER_SOURCE, MONEYTREE_SYNC_EXTERNAL_KEY, MoneyLedgerImportReport,
-        NotificationInput, PlannedAction, RunwayEvent, RunwayReport, ShoeboxDocument,
-        TargetService, TodoItem, UploadedFilePart, classify_upload_batch, detect_image_format,
-        evaluate_moneytree_sync_reminder, format_yen, is_amount_unknown_bank_notification,
-        ordered_parts_sha256_hex, plan_shoebox_document_actions, plan_shortfall_sync, sha256_hex,
+        CalendarHorizon, DetectedFileKind, HOME_BUTLER_SOURCE, MONEYTREE_SYNC_EXTERNAL_KEY,
+        MoneyLedgerImportReport, NotificationInput, PlannedAction, RunwayEvent, RunwayReport,
+        ShoeboxDocument, TargetService, TodoItem, UploadedFilePart, classify_upload_batch,
+        detect_image_format, evaluate_moneytree_sync_reminder, format_yen,
+        is_amount_unknown_bank_notification, is_todo_remind_due, ordered_parts_sha256_hex,
+        parse_date_prefix, plan_shoebox_document_actions_at, plan_shortfall_sync, sha256_hex,
     },
     email_classifier::{LlmClassifier, OpenAiLlmClassifier},
     error::Error,
     gmail::{GmailFetcher, ImapGmailFetcher},
+    google_calendar::{CalendarEvent, CalendarUpsertRequest},
 };
 
 pub type Clock = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
@@ -37,6 +40,7 @@ pub struct Orchestrator {
     gmail: Option<Arc<dyn GmailFetcher>>,
     llm: Option<Arc<dyn LlmClassifier>>,
     clock: Clock,
+    notify_tx: broadcast::Sender<PushNotification>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -99,11 +103,53 @@ pub struct NotificationIngestResponse {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct CalendarSyncResponse {
+    pub enabled: bool,
+    pub event_id: Option<i64>,
+    pub checked_events: usize,
+    pub promoted_todos: usize,
+    pub notifications_sent: usize,
+    pub already_notified: usize,
+    pub failed_actions: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TodoReminderCheckResponse {
+    pub checked_todos: usize,
+    pub notified_count: usize,
+    pub notifications: Vec<PushNotification>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BriefingResponse {
+    pub date: String,
+    pub latest_seq: i64,
+    pub count: usize,
+    pub open_todos: Vec<TodoItem>,
+    pub due_this_week: Vec<TodoItem>,
+    pub unread_reminders: Vec<PushNotification>,
+    pub notifications: Vec<PushNotification>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BriefingNotifyResponse {
+    pub status: String,
+    pub count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notification: Option<PushNotification>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub briefing: Option<BriefingResponse>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ServiceHealth {
     pub money_ledger: String,
     pub todo_list: String,
     pub shoebox: String,
     pub service_ledger: String,
+    pub google_calendar: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -135,6 +181,7 @@ pub struct DashboardRunway {
 pub struct DashboardResponse {
     pub service_health: ServiceHealth,
     pub gmail_enabled: bool,
+    pub calendar_enabled: bool,
     pub gmail_service_audit: Option<GmailServiceCursor>,
     pub runway: Option<DashboardRunway>,
     pub review_count: Option<usize>,
@@ -187,6 +234,7 @@ impl Orchestrator {
         let llm: Option<Arc<dyn LlmClassifier>> = OpenAiLlmClassifier::from_config(&config)?
             .map(|c| Arc::new(c) as Arc<dyn LlmClassifier>);
         let clients = DownstreamClients::new(config)?;
+        let (notify_tx, _) = broadcast::channel(256);
         Ok(Self {
             store,
             clients,
@@ -194,7 +242,45 @@ impl Orchestrator {
             gmail,
             llm,
             clock,
+            notify_tx,
         })
+    }
+
+    /// Subscribes to live smartphone push notifications for SSE delivery.
+    #[must_use]
+    pub fn subscribe_notifications(&self) -> broadcast::Receiver<PushNotification> {
+        self.notify_tx.subscribe()
+    }
+
+    pub(crate) fn local_today(&self) -> Date {
+        self.now().to_offset(self.config().tz_offset).date()
+    }
+
+    pub(crate) fn calendar_horizon(&self) -> CalendarHorizon {
+        CalendarHorizon {
+            today: self.local_today(),
+            lead_days: self.config().calendar_remind_lead_days,
+            calendar_enabled: self.clients.google_calendar_enabled(),
+        }
+    }
+
+    fn publish_push_notification(
+        &self,
+        kind: &str,
+        dedup_key: Option<&str>,
+        title: &str,
+        body: &str,
+        url: Option<&str>,
+        payload: &Value,
+    ) -> Result<Option<PushNotification>, Error> {
+        let Some(notif) = self
+            .store
+            .insert_push_notification(kind, dedup_key, title, body, url, payload)?
+        else {
+            return Ok(None);
+        };
+        let _ = self.notify_tx.send(notif.clone());
+        Ok(Some(notif))
     }
 
     #[must_use]
@@ -654,12 +740,16 @@ impl Orchestrator {
             }
         };
 
-        let shoebox_base = self
-            .config()
-            .shoebox_url
-            .as_deref()
-            .unwrap_or("http://localhost:5001");
-        let planned = plan_shoebox_document_actions(&doc, shoebox_base);
+        let shoebox_public_base = self.config().shoebox_public_base_url();
+        let planned = plan_shoebox_document_actions_at(
+            &doc,
+            shoebox_public_base,
+            CalendarHorizon {
+                today: self.local_today(),
+                lead_days: self.config().calendar_remind_lead_days,
+                calendar_enabled: self.clients.google_calendar_enabled(),
+            },
+        );
         let (_, failed) = self.execute_planned_actions(event_id, &planned).await?;
 
         let status = if failed > 0 {
@@ -922,7 +1012,7 @@ impl Orchestrator {
     /// # Errors
     /// Returns an error if `shoebox` is unreachable.
     pub async fn sync_shoebox(&self) -> Result<ShoeboxSyncResponse, Error> {
-        let Some(shoebox_base) = self.config().shoebox_url.as_deref() else {
+        if self.config().shoebox_url.is_none() {
             return Ok(ShoeboxSyncResponse {
                 event_id: None,
                 processed_documents: 0,
@@ -930,7 +1020,7 @@ impl Orchestrator {
                 actions_failed: 0,
                 cursor: self.store.get_sync_state("shoebox_cursor")?,
             });
-        };
+        }
 
         let cursor = self.store.get_sync_state("shoebox_cursor")?;
         let docs = self
@@ -963,8 +1053,14 @@ impl Orchestrator {
         let mut new_cursor = cursor.clone();
         let mut cursor_blocked = false;
 
+        let shoebox_public_base = self.config().shoebox_public_base_url().to_owned();
+        let horizon = CalendarHorizon {
+            today: self.local_today(),
+            lead_days: self.config().calendar_remind_lead_days,
+            calendar_enabled: self.clients.google_calendar_enabled(),
+        };
         for doc in &docs {
-            let planned = plan_shoebox_document_actions(doc, shoebox_base);
+            let planned = plan_shoebox_document_actions_at(doc, &shoebox_public_base, horizon);
             let (ok, fail) = self.execute_planned_actions(event_id, &planned).await?;
             total_succeeded += ok;
             total_failed += fail;
@@ -1202,52 +1298,7 @@ impl Orchestrator {
     /// # Errors
     /// Returns a DB error if local `SQLite` queries fail.
     pub async fn get_dashboard(&self) -> Result<DashboardResponse, Error> {
-        let (ml_health, runway, review_count) = if self.config().money_ledger_url.is_some() {
-            match self.clients.money_ledger_get_runway().await {
-                Ok(rep) => {
-                    let reviews = self
-                        .clients
-                        .money_ledger_list_reviews()
-                        .await
-                        .ok()
-                        .map(|v| v.len());
-                    let shortfalls: Vec<ShortfallItem> =
-                        rep.bank_runways
-                            .iter()
-                            .flat_map(|b| {
-                                b.events.iter().filter(|e| e.shortfall_yen > 0).map(|e| {
-                                    ShortfallItem {
-                                        account_id: b.account_id,
-                                        account_name: b.account_name.clone(),
-                                        bill_id: e.bill_id,
-                                        title: e.title.clone(),
-                                        amount_yen: e.amount_yen,
-                                        shortfall_yen: e.shortfall_yen,
-                                        funding_deadline_at: e.funding_deadline_at.clone(),
-                                        retry_deadline_at: e.retry_deadline_at.clone(),
-                                        shortfall_key: e.shortfall_key.clone(),
-                                        evidence_url: e.evidence_url.clone(),
-                                    }
-                                })
-                            })
-                            .collect();
-                    let has_shortfall = !shortfalls.is_empty();
-                    let dash_runway = DashboardRunway {
-                        total_bank_cash_yen: rep.total_bank_cash_yen,
-                        scheduled_bills_yen: rep.scheduled_bills_yen,
-                        unbilled_card_spend_yen: rep.unbilled_card_spend_yen,
-                        free_cash_yen: rep.free_cash_yen,
-                        last_reconciled_at: rep.last_reconciled_at,
-                        has_shortfall,
-                        shortfalls,
-                    };
-                    ("ok".to_owned(), Some(dash_runway), reviews)
-                }
-                Err(_) => ("error".to_owned(), None, None),
-            }
-        } else {
-            ("unconfigured".to_owned(), None, None)
-        };
+        let (ml_health, runway, review_count) = self.fetch_dashboard_runway().await;
 
         let (todo_health, open_todos) = if self.config().todo_list_url.is_some() {
             match self.clients.todo_list_list(Some(false), None, None).await {
@@ -1285,14 +1336,22 @@ impl Orchestrator {
             .store
             .get_gmail_service_cursor(&self.config().gmail_mailbox)?;
 
+        let google_calendar_health = if self.clients.google_calendar_enabled() {
+            "ok".to_owned()
+        } else {
+            "unconfigured".to_owned()
+        };
+
         Ok(DashboardResponse {
             service_health: ServiceHealth {
                 money_ledger: ml_health,
                 todo_list: todo_health,
                 shoebox: shoebox_health,
                 service_ledger: service_ledger_health,
+                google_calendar: google_calendar_health,
             },
             gmail_enabled: self.gmail.is_some(),
+            calendar_enabled: self.clients.google_calendar_enabled(),
             gmail_service_audit,
             runway,
             review_count,
@@ -1301,6 +1360,457 @@ impl Orchestrator {
             recent_documents,
             recent_events,
             stale_accounts,
+        })
+    }
+
+    async fn fetch_dashboard_runway(&self) -> (String, Option<DashboardRunway>, Option<usize>) {
+        if self.config().money_ledger_url.is_none() {
+            return ("unconfigured".to_owned(), None, None);
+        }
+        let Ok(rep) = self.clients.money_ledger_get_runway().await else {
+            return ("error".to_owned(), None, None);
+        };
+        let reviews = self
+            .clients
+            .money_ledger_list_reviews()
+            .await
+            .ok()
+            .map(|v| v.len());
+        let shortfalls: Vec<ShortfallItem> = rep
+            .bank_runways
+            .iter()
+            .flat_map(|b| {
+                b.events
+                    .iter()
+                    .filter(|e| e.shortfall_yen > 0)
+                    .map(|e| ShortfallItem {
+                        account_id: b.account_id,
+                        account_name: b.account_name.clone(),
+                        bill_id: e.bill_id,
+                        title: e.title.clone(),
+                        amount_yen: e.amount_yen,
+                        shortfall_yen: e.shortfall_yen,
+                        funding_deadline_at: e.funding_deadline_at.clone(),
+                        retry_deadline_at: e.retry_deadline_at.clone(),
+                        shortfall_key: e.shortfall_key.clone(),
+                        evidence_url: e.evidence_url.clone(),
+                    })
+            })
+            .collect();
+        let has_shortfall = !shortfalls.is_empty();
+        let dash_runway = DashboardRunway {
+            total_bank_cash_yen: rep.total_bank_cash_yen,
+            scheduled_bills_yen: rep.scheduled_bills_yen,
+            unbilled_card_spend_yen: rep.unbilled_card_spend_yen,
+            free_cash_yen: rep.free_cash_yen,
+            last_reconciled_at: rep.last_reconciled_at,
+            has_shortfall,
+            shortfalls,
+        };
+        ("ok".to_owned(), Some(dash_runway), reviews)
+    }
+
+    /// Scans Google Calendar events within `[today, today + CALENDAR_REMIND_LEAD_DAYS]`,
+    /// idempotently promotes each unnotified event to `todo-list`, and emits a push notification.
+    ///
+    /// # Errors
+    /// Returns `Error::Downstream` if listing Google Calendar events fails.
+    pub async fn sync_calendar_reminders(&self) -> Result<CalendarSyncResponse, Error> {
+        if !self.clients.google_calendar_enabled() {
+            return Ok(CalendarSyncResponse {
+                enabled: false,
+                event_id: None,
+                checked_events: 0,
+                promoted_todos: 0,
+                notifications_sent: 0,
+                already_notified: 0,
+                failed_actions: 0,
+            });
+        }
+
+        let today = self.local_today();
+        let lead_days = self.config().calendar_remind_lead_days;
+        let end_date = today + Duration::days(lead_days);
+        let events = self
+            .clients
+            .google_calendar_list_events(today, end_date, self.config().tz_offset)
+            .await
+            .map_err(Error::Downstream)?;
+
+        let mut checked_events = 0usize;
+        let mut promoted_todos = 0usize;
+        let mut notifications_sent = 0usize;
+        let mut already_notified = 0usize;
+        let mut failed_actions = 0usize;
+        let mut audit_event_id: Option<i64> = None;
+
+        for cal_ev in &events {
+            let Some(start_date) = cal_ev.start_date() else {
+                continue;
+            };
+            let days_until = (start_date - today).whole_days();
+            if days_until < 0 || days_until > lead_days {
+                continue;
+            }
+            checked_events += 1;
+
+            let source_key = cal_ev
+                .home_butler_key()
+                .map_or_else(|| format!("gcal:event:{}", cal_ev.id), str::to_owned);
+            let due_str = start_date.to_string();
+            let dedup_key = format!("calendar_lead:{source_key}:{due_str}");
+            if self.store.has_push_notification_dedup_key(&dedup_key)? {
+                already_notified += 1;
+                continue;
+            }
+
+            let event_id = if let Some(id) = audit_event_id {
+                id
+            } else {
+                let id = self.store.create_event(
+                    "calendar_sync",
+                    HOME_BUTLER_SOURCE,
+                    None,
+                    "Google カレンダー期限巡回",
+                    &json!({
+                        "today": today.to_string(),
+                        "lead_days": lead_days,
+                    }),
+                    "pending",
+                )?;
+                audit_event_id = Some(id);
+                id
+            };
+
+            let (promoted, notified, failed) = self
+                .promote_calendar_event(event_id, cal_ev, &source_key, &due_str, &dedup_key)
+                .await?;
+            promoted_todos += usize::from(promoted);
+            notifications_sent += usize::from(notified);
+            failed_actions += usize::from(failed);
+        }
+
+        if let Some(event_id) = audit_event_id {
+            let status = if failed_actions == 0 {
+                "succeeded"
+            } else if promoted_todos > 0 || notifications_sent > 0 {
+                "partial_failure"
+            } else {
+                "failed"
+            };
+            let summary_text = format!(
+                "カレンダー期限巡回完了（対象 {checked_events} 件 / ToDo投入 {promoted_todos} 件 / 通知 {notifications_sent} 件 / 失敗 {failed_actions} 件）"
+            );
+            self.store
+                .update_event_status(event_id, status, Some(&summary_text))?;
+        }
+
+        Ok(CalendarSyncResponse {
+            enabled: true,
+            event_id: audit_event_id,
+            checked_events,
+            promoted_todos,
+            notifications_sent,
+            already_notified,
+            failed_actions,
+        })
+    }
+
+    async fn promote_calendar_event(
+        &self,
+        event_id: i64,
+        cal_ev: &CalendarEvent,
+        source_key: &str,
+        due_str: &str,
+        dedup_key: &str,
+    ) -> Result<(bool, bool, bool), Error> {
+        let summary = if cal_ev.summary.trim().is_empty() {
+            "予定".to_owned()
+        } else {
+            cal_ev.summary.trim().to_owned()
+        };
+        let url = cal_ev
+            .home_butler_url()
+            .or(cal_ev.html_link.as_deref())
+            .map(str::to_owned);
+        let body = cal_ev
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || format!("Google カレンダー予定（{due_str}）"),
+                str::to_owned,
+            );
+
+        let mut todo_id: Option<String> = None;
+        let mut promoted = false;
+        let mut failed = false;
+        if self.config().todo_list_url.is_some() {
+            let mut payload = json!({
+                "title": summary,
+                "due": due_str,
+                "external_key": source_key,
+                "source": HOME_BUTLER_SOURCE,
+                "body": body,
+            });
+            if let Some(ref link) = url {
+                payload["url"] = json!(link);
+            }
+            let aid = self.store.upsert_action(
+                event_id,
+                &format!("todo:upsert:{source_key}"),
+                TargetService::TodoList.as_str(),
+                "todo_upsert",
+                &payload,
+            )?;
+            match self.clients.todo_list_upsert(&payload).await {
+                Ok(todo) => {
+                    let val = serde_json::to_value(&todo).unwrap_or(Value::Null);
+                    self.store
+                        .mark_action_succeeded(aid, Some(&todo.id), Some(&val))?;
+                    todo_id = Some(todo.id);
+                    promoted = true;
+                }
+                Err(err) => {
+                    self.store.mark_action_failed(aid, &err)?;
+                    failed = true;
+                }
+            }
+        }
+
+        if failed {
+            return Ok((promoted, false, true));
+        }
+
+        let notif_title = format!("今週やったほうがよくないですか？（{due_str}: {summary}）");
+        let notif_payload = json!({
+            "calendar_event_id": cal_ev.id,
+            "source_key": source_key,
+            "due_date": due_str,
+            "summary": summary,
+            "todo_id": todo_id,
+        });
+        let notified = self
+            .publish_push_notification(
+                "calendar_lead",
+                Some(dedup_key),
+                &notif_title,
+                &body,
+                url.as_deref(),
+                &notif_payload,
+            )?
+            .is_some();
+        Ok((promoted, notified, false))
+    }
+
+    /// Checks open `todo-list` items for due `remind_at` timestamps (`YYYY-MM-DDTHH:MM` in configured TZ),
+    /// permanently deduplicating per `(todo_id, remind_at)` and emitting push notifications via SSE.
+    ///
+    /// # Errors
+    /// Returns `Error::Downstream` if `todo-list` is unreachable.
+    pub async fn check_todo_reminders(&self) -> Result<TodoReminderCheckResponse, Error> {
+        if self.config().todo_list_url.is_none() {
+            return Ok(TodoReminderCheckResponse {
+                checked_todos: 0,
+                notified_count: 0,
+                notifications: Vec::new(),
+            });
+        }
+
+        let open_todos = self
+            .clients
+            .todo_list_list(Some(false), None, None)
+            .await
+            .map_err(Error::Downstream)?;
+        let now = self.now();
+        let tz_offset = self.config().tz_offset;
+        let checked_todos = open_todos.len();
+        let mut notifications = Vec::new();
+
+        for todo in &open_todos {
+            let Some(remind_at) = is_todo_remind_due(todo, now, tz_offset) else {
+                continue;
+            };
+            let dedup_key = format!("todo_remind:{}:{remind_at}", todo.id);
+            let title = format!("リマインド: {}", todo.title);
+            let body = if todo.body.trim().is_empty() {
+                format!("予定時刻 {remind_at} になりました。")
+            } else {
+                todo.body.clone()
+            };
+            let payload = json!({
+                "todo_id": todo.id,
+                "title": todo.title,
+                "remind_at": remind_at,
+                "due": todo.due,
+            });
+            if let Some(notif) = self.publish_push_notification(
+                "todo_remind",
+                Some(&dedup_key),
+                &title,
+                &body,
+                todo.url.as_deref(),
+                &payload,
+            )? {
+                notifications.push(notif);
+            }
+        }
+
+        if !notifications.is_empty() {
+            let summary = format!("ToDo 時刻リマインド送信（{} 件）", notifications.len());
+            let _ = self.store.create_event(
+                "todo_reminder",
+                HOME_BUTLER_SOURCE,
+                None,
+                &summary,
+                &json!({
+                    "notified_count": notifications.len(),
+                    "seqs": notifications.iter().map(|n| n.seq).collect::<Vec<_>>(),
+                }),
+                "succeeded",
+            )?;
+        }
+
+        Ok(TodoReminderCheckResponse {
+            checked_todos,
+            notified_count: notifications.len(),
+            notifications,
+        })
+    }
+
+    /// Builds the current briefing snapshot (latest `seq`, unread reminders, due-this-week, open `ToDos`).
+    ///
+    /// # Errors
+    /// Returns `Error::Downstream` if `todo-list` is configured and unreachable.
+    pub async fn get_briefing(&self, since_seq: Option<i64>) -> Result<BriefingResponse, Error> {
+        let open_todos = if self.config().todo_list_url.is_some() {
+            self.clients
+                .todo_list_list(Some(false), None, None)
+                .await
+                .map_err(Error::Downstream)?
+        } else {
+            Vec::new()
+        };
+        self.build_briefing_from_todos(open_todos, since_seq.unwrap_or(0))
+    }
+
+    fn build_briefing_from_todos(
+        &self,
+        open_todos: Vec<TodoItem>,
+        since_seq: i64,
+    ) -> Result<BriefingResponse, Error> {
+        let today = self.local_today();
+        let horizon = today + Duration::days(self.config().calendar_remind_lead_days);
+        let due_this_week: Vec<TodoItem> = open_todos
+            .iter()
+            .filter(|t| {
+                t.due
+                    .as_deref()
+                    .and_then(parse_date_prefix)
+                    .is_some_and(|d| d <= horizon)
+            })
+            .cloned()
+            .collect();
+        let latest_seq = self.store.latest_push_notification_seq()?;
+        let notifications = self.store.list_push_notifications_since(since_seq, 50)?;
+        let unread_reminders: Vec<PushNotification> = notifications
+            .iter()
+            .filter(|n| n.kind == "todo_remind")
+            .cloned()
+            .collect();
+        let count = open_todos.len();
+
+        Ok(BriefingResponse {
+            date: today.to_string(),
+            latest_seq,
+            count,
+            open_todos,
+            due_this_week,
+            unread_reminders,
+            notifications,
+        })
+    }
+
+    /// Issues the morning "おはよう" briefing notification when at least 1 open `ToDo` exists.
+    /// Returns `{"status": "empty", "count": 0}` without emitting any notification when 0 open `ToDo`s exist.
+    ///
+    /// # Errors
+    /// Returns `Error::Downstream` if `todo-list` is configured and unreachable.
+    pub async fn notify_morning_briefing(&self) -> Result<BriefingNotifyResponse, Error> {
+        let open_todos = if self.config().todo_list_url.is_some() {
+            self.clients
+                .todo_list_list(Some(false), None, None)
+                .await
+                .map_err(Error::Downstream)?
+        } else {
+            Vec::new()
+        };
+
+        if open_todos.is_empty() {
+            return Ok(BriefingNotifyResponse {
+                status: "empty".to_owned(),
+                count: 0,
+                seq: None,
+                notification: None,
+                briefing: None,
+            });
+        }
+
+        let count = open_todos.len();
+        let pre_briefing = self.build_briefing_from_todos(open_todos, 0)?;
+        let title = format!("おはようブリーフィング（未完了 ToDo {count} 件）");
+        let mut lines = Vec::new();
+        if !pre_briefing.due_this_week.is_empty() {
+            lines.push(format!("今週期限: {} 件", pre_briefing.due_this_week.len()));
+        }
+        for todo in pre_briefing.open_todos.iter().take(5) {
+            if let Some(ref due) = todo.due {
+                lines.push(format!("・{}（期限: {due}）", todo.title));
+            } else {
+                lines.push(format!("・{}", todo.title));
+            }
+        }
+        let body = lines.join("\n");
+        let payload = json!({
+            "date": pre_briefing.date,
+            "count": count,
+            "due_this_week_count": pre_briefing.due_this_week.len(),
+            "unread_reminders_count": pre_briefing.unread_reminders.len(),
+        });
+
+        let notif = self.publish_push_notification(
+            "morning_briefing",
+            None,
+            &title,
+            &body,
+            None,
+            &payload,
+        )?;
+        let seq = notif.as_ref().map(|n| n.seq);
+        let latest_seq = self.store.latest_push_notification_seq()?;
+        let updated_notifications = self.store.list_push_notifications_since(0, 50)?;
+        let briefing = BriefingResponse {
+            latest_seq,
+            notifications: updated_notifications,
+            ..pre_briefing
+        };
+
+        let _ = self.store.create_event(
+            "morning_briefing",
+            HOME_BUTLER_SOURCE,
+            None,
+            &title,
+            &payload,
+            "succeeded",
+        )?;
+
+        Ok(BriefingNotifyResponse {
+            status: "notified".to_owned(),
+            count,
+            seq,
+            notification: notif,
+            briefing: Some(briefing),
         })
     }
 
@@ -1314,6 +1824,11 @@ impl Orchestrator {
         for plan in planned {
             if plan.target_service == TargetService::ServiceLedger
                 && self.config().service_ledger_url.is_none()
+            {
+                continue;
+            }
+            if plan.target_service == TargetService::GoogleCalendar
+                && !self.clients.google_calendar_enabled()
             {
                 continue;
             }
@@ -1416,6 +1931,16 @@ impl Orchestrator {
                         res.remote_id.as_deref(),
                         Some(&res.response_json),
                     )
+                    .map_err(|e| e.to_string())
+            }
+            "calendar_upsert" => {
+                let req: CalendarUpsertRequest =
+                    serde_json::from_value(action.request_json.clone())
+                        .map_err(|e| format!("invalid calendar_upsert request: {e}"))?;
+                let ev = self.clients.google_calendar_upsert_event(&req).await?;
+                let val = serde_json::to_value(&ev).unwrap_or(Value::Null);
+                self.store
+                    .mark_action_succeeded(action.id, Some(&ev.id), Some(&val))
                     .map_err(|e| e.to_string())
             }
             "tx_upsert" | "tx_enrich" | "holding_trade" => {

@@ -411,6 +411,10 @@ async fn mock_post_todo(
         title,
         url: body.get("url").and_then(Value::as_str).map(str::to_owned),
         due: body.get("due").and_then(Value::as_str).map(str::to_owned),
+        remind_at: body
+            .get("remind_at")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         source: body
             .get("source")
             .and_then(Value::as_str)

@@ -36,6 +36,13 @@ pub struct EventIdArgs {
     pub id: i64,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BriefingArgs {
+    #[serde(default)]
+    pub since_seq: Option<i64>,
+}
+
 fn answer(result: Result<Value, Error>) -> CallToolResult {
     match result {
         Ok(value) => CallToolResult::structured(value),
@@ -82,10 +89,38 @@ impl HomeButlerMcp {
     }
 
     #[tool(
-        description = "Poll shoebox for newly updated documents and route payment requests or auto-debit notices to todo-list and money-ledger."
+        description = "Poll shoebox for newly updated documents and route payment requests, procedures, or auto-debit notices to Google Calendar, todo-list, and money-ledger."
     )]
     async fn shoebox_sync(&self, Parameters(_): Parameters<EmptyArgs>) -> CallToolResult {
         answer(self.orch.sync_shoebox().await.map(to_value))
+    }
+
+    #[tool(
+        description = "Scan Google Calendar events within the lead-day window, promote them to todo-list, and emit push notifications."
+    )]
+    async fn calendar_sync(&self, Parameters(_): Parameters<EmptyArgs>) -> CallToolResult {
+        answer(self.orch.sync_calendar_reminders().await.map(to_value))
+    }
+
+    #[tool(
+        description = "Check open todo-list items for due remind_at timestamps and emit one-time push notifications."
+    )]
+    async fn reminders_check(&self, Parameters(_): Parameters<EmptyArgs>) -> CallToolResult {
+        answer(self.orch.check_todo_reminders().await.map(to_value))
+    }
+
+    #[tool(
+        description = "Get the current briefing snapshot (latest seq, unread reminders, due-this-week ToDos, open ToDos)."
+    )]
+    async fn briefing_get(&self, Parameters(args): Parameters<BriefingArgs>) -> CallToolResult {
+        answer(self.orch.get_briefing(args.since_seq).await.map(to_value))
+    }
+
+    #[tool(
+        description = "Trigger the morning briefing push notification when open ToDos exist; returns status=empty when 0 open ToDos."
+    )]
+    async fn briefing_notify(&self, Parameters(_): Parameters<EmptyArgs>) -> CallToolResult {
+        answer(self.orch.notify_morning_briefing().await.map(to_value))
     }
 
     #[tool(

@@ -3,6 +3,7 @@ export interface ServiceHealth {
   todo_list: string;
   shoebox: string;
   service_ledger?: string;
+  google_calendar?: string;
 }
 
 export interface ShortfallItem {
@@ -33,6 +34,7 @@ export interface TodoItem {
   title: string;
   url: string | null;
   due: string | null;
+  remind_at?: string | null;
   source: string | null;
   external_key: string | null;
   done_at: string | null;
@@ -120,6 +122,7 @@ export interface GmailServiceAuditResponse {
 export interface DashboardResponse {
   service_health: ServiceHealth;
   gmail_enabled?: boolean;
+  calendar_enabled?: boolean;
   gmail_service_audit?: GmailServiceAuditCursor | null;
   runway: DashboardRunway | null;
   review_count: number | null;
@@ -251,6 +254,8 @@ export function docNatureLabel(nature: string): string {
   switch (nature) {
     case "payment_request":
       return "支払依頼";
+    case "procedure":
+      return "手続き";
     case "billing_notice":
       return "請求通知";
     case "receipt":
@@ -282,6 +287,12 @@ export function eventTypeLabel(eventType: string): string {
       return "突合チェック";
     case "shoebox_poll":
       return "書面同期";
+    case "calendar_sync":
+      return "カレンダー同期";
+    case "todo_reminder":
+      return "リマインド通知";
+    case "morning_briefing":
+      return "朝ブリーフィング";
     case "market_prices":
       return "時価更新";
     case "notification":
@@ -324,6 +335,8 @@ export function targetServiceLabel(service: string): string {
       return "todo-list";
     case "shoebox":
       return "shoebox";
+    case "google_calendar":
+      return "Google カレンダー";
     case "market_data":
       return "market-data";
     case "llm":
@@ -347,6 +360,8 @@ export function actionTypeLabel(actionType: string): string {
       return "ToDo登録";
     case "todo_complete_by_key":
       return "ToDo完了";
+    case "calendar_upsert":
+      return "カレンダー登録";
     case "tx_upsert":
       return "明細登録";
     case "tx_enrich":

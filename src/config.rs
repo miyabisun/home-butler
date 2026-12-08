@@ -13,6 +13,7 @@ pub struct Config {
     pub shoebox_url: Option<String>,
     pub todo_list_url: Option<String>,
     pub money_ledger_url: Option<String>,
+    pub service_ledger_url: Option<String>,
     pub moneytree_sync_interval_days: i64,
     pub pre_debit_sync_days: i64,
     pub poll_interval: Duration,
@@ -34,6 +35,7 @@ impl fmt::Debug for Config {
             .field("shoebox_url", &self.shoebox_url)
             .field("todo_list_url", &self.todo_list_url)
             .field("money_ledger_url", &self.money_ledger_url)
+            .field("service_ledger_url", &self.service_ledger_url)
             .field(
                 "moneytree_sync_interval_days",
                 &self.moneytree_sync_interval_days,
@@ -66,6 +68,7 @@ impl Default for Config {
             shoebox_url: None,
             todo_list_url: None,
             money_ledger_url: None,
+            service_ledger_url: None,
             moneytree_sync_interval_days: 14,
             pre_debit_sync_days: 5,
             poll_interval: Duration::from_hours(1),
@@ -98,6 +101,7 @@ impl Config {
         let shoebox_url = read_optional_url("SHOEBOX_URL")?;
         let todo_list_url = read_optional_url("TODO_LIST_URL")?;
         let money_ledger_url = read_optional_url("MONEY_LEDGER_URL")?;
+        let service_ledger_url = read_optional_url("SERVICE_LEDGER_URL")?;
 
         let moneytree_sync_interval_days =
             read_positive_i64("MONEYTREE_SYNC_INTERVAL_DAYS", 14, 1..=365)?;
@@ -138,6 +142,7 @@ impl Config {
             shoebox_url,
             todo_list_url,
             money_ledger_url,
+            service_ledger_url,
             moneytree_sync_interval_days,
             pre_debit_sync_days,
             poll_interval: Duration::from_secs(u64::try_from(poll_secs).unwrap_or(3600)),

@@ -1,4 +1,4 @@
-//! HTTP clients for downstream services (`money-ledger`, `todo-list`, `shoebox`)
+//! HTTP clients for downstream services (`money-ledger`, `todo-list`, `shoebox`, `service-ledger`)
 //! and public market quote fetching behind an injectable trait.
 
 use std::{future::Future, pin::Pin, time::Duration};
@@ -19,6 +19,14 @@ use crate::{
 const CHROME_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
 /// Extended HTTP timeout for `shoebox` document uploads (photo-to-PDF conversion + LLM extraction).
 pub const SHOEBOX_UPLOAD_TIMEOUT: Duration = Duration::from_mins(2);
+
+/// Result of calling `service-ledger` `POST /api/services`.
+#[derive(Debug, Clone)]
+pub struct ServiceLedgerUpsertResult {
+    pub remote_id: Option<String>,
+    pub duplicate: bool,
+    pub response_json: Value,
+}
 
 /// One `file` part forwarded to `shoebox` `POST /api/documents`.
 #[derive(Debug, Clone)]
@@ -429,6 +437,91 @@ impl DownstreamClients {
             .await
             .map_err(|e| format!("shoebox list failed: {e}"))?;
         parse_json_response(resp, "shoebox").await
+    }
+
+    /// Checks `service-ledger` health endpoint (`GET /api/health`).
+    ///
+    /// # Errors
+    /// Returns an error on connection failure or non-2xx response.
+    pub async fn service_ledger_health(&self) -> Result<Value, String> {
+        let base = Self::require_url(
+            self.config.service_ledger_url.as_deref(),
+            "SERVICE_LEDGER_URL",
+        )?;
+        let resp = self
+            .http
+            .get(format!("{base}/api/health"))
+            .send()
+            .await
+            .map_err(|e| format!("service-ledger health failed: {e}"))?;
+        parse_json_response(resp, "service-ledger").await
+    }
+
+    /// Registers a service into `service-ledger` (`POST /api/services`).
+    /// HTTP 409 with `{"code": "duplicate", "existing_id": ...}` is treated as idempotent success
+    /// without overwriting the existing record.
+    ///
+    /// # Errors
+    /// Returns an error on connection failure or non-2xx/non-duplicate HTTP response.
+    pub async fn service_ledger_upsert(
+        &self,
+        payload: &Value,
+    ) -> Result<ServiceLedgerUpsertResult, String> {
+        let base = Self::require_url(
+            self.config.service_ledger_url.as_deref(),
+            "SERVICE_LEDGER_URL",
+        )?;
+        let resp = self
+            .http
+            .post(format!("{base}/api/services"))
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| format!("service-ledger upsert failed: {e}"))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("service-ledger read body failed: {e}"))?;
+
+        if status == reqwest::StatusCode::CONFLICT
+            && let Ok(mut parsed) = serde_json::from_str::<Value>(&text)
+            && parsed.get("code").and_then(Value::as_str) == Some("duplicate")
+        {
+            let existing_id = parsed
+                .get("existing_id")
+                .and_then(Value::as_i64)
+                .map(|n| n.to_string());
+            if let Some(obj) = parsed.as_object_mut() {
+                obj.insert("duplicate".to_owned(), json!(true));
+            }
+            return Ok(ServiceLedgerUpsertResult {
+                remote_id: existing_id,
+                duplicate: true,
+                response_json: parsed,
+            });
+        }
+
+        if !status.is_success() {
+            let snippet: String = text.chars().take(240).collect();
+            return Err(format!("service-ledger HTTP {status}: {snippet}"));
+        }
+
+        let parsed: Value = serde_json::from_str(&text).map_err(|e| {
+            format!(
+                "service-ledger invalid JSON ({e}): {}",
+                &text[..text.len().min(160)]
+            )
+        })?;
+        let remote_id = parsed
+            .get("id")
+            .and_then(Value::as_i64)
+            .map(|n| n.to_string());
+        Ok(ServiceLedgerUpsertResult {
+            remote_id,
+            duplicate: false,
+            response_json: parsed,
+        })
     }
 }
 

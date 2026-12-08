@@ -153,15 +153,45 @@ async fn layout_1440x900(page: Arc<Page>, server: Arc<Server>) {
     )
     .await;
     page.until(
-        "history tab rendered with gmail routing event",
-        "return document.body.innerText.includes('監査ログ・メール振り分け') && document.body.innerText.includes('クレカ速報') && document.body.innerText.includes('再実行');",
+        "history tab rendered with gmail and service-ledger events",
+        "return document.body.innerText.includes('監査ログ・メール振り分け') && document.body.innerText.includes('クレカ速報') && document.body.innerText.includes('サービス登録') && document.body.innerText.includes('再実行');",
+        json!(null),
+    )
+    .await;
+    // Expand details on service-ledger events so action labels are visible in screenshots
+    page.js(
+        "document.querySelectorAll('details.event-details').forEach(d => { d.open = true; }); const target = Array.from(document.querySelectorAll('.event-card')).find(el => el.innerText.includes('一部失敗') || el.innerText.includes('サービス登録: Example Cloud')); target?.scrollIntoView({ block: 'start' });",
+        json!(null),
+    )
+    .await;
+    page.until(
+        "service-ledger action label rendered",
+        "return document.body.innerText.includes('service-ledger / サービス登録');",
         json!(null),
     )
     .await;
     assert_no_horizontal_overflow(&page, "1440x900 light history").await;
     maybe_capture(&page, "history-1440-light.png").await;
 
-    // Click rerun button on the Gmail routing event and ensure it completes cleanly
+    page.look("dark", 1440, 900).await;
+    set_theme(&page, "dark").await;
+    assert_no_horizontal_overflow(&page, "1440x900 dark history").await;
+    maybe_capture(&page, "history-1440-dark.png").await;
+
+    // Click retry button on the failed service-ledger shoebox event if present, then rerun Gmail event
+    page.js(
+        "Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '再試行')?.click();",
+        json!(null),
+    )
+    .await;
+    page.until(
+        "service-ledger event retry finished",
+        "return !Array.from(document.querySelectorAll('button')).some(b => b.textContent.trim() === '再試行中…');",
+        json!(null),
+    )
+    .await;
+
+    // Click rerun button on the service_registration Gmail event and ensure it completes cleanly
     page.js(
         "Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '再実行')?.click();",
         json!(null),
@@ -173,11 +203,6 @@ async fn layout_1440x900(page: Arc<Page>, server: Arc<Server>) {
         json!(null),
     )
     .await;
-
-    page.look("dark", 1440, 900).await;
-    set_theme(&page, "dark").await;
-    assert_no_horizontal_overflow(&page, "1440x900 dark history").await;
-    maybe_capture(&page, "history-1440-dark.png").await;
 }
 
 async fn layout_375x812(page: Arc<Page>, server: Arc<Server>) {
@@ -201,12 +226,22 @@ async fn layout_375x812(page: Arc<Page>, server: Arc<Server>) {
     .await;
     page.until(
         "history tab rendered at 375px",
-        "return document.body.innerText.includes('クレカ速報');",
+        "return document.body.innerText.includes('クレカ速報') && document.body.innerText.includes('サービス登録');",
+        json!(null),
+    )
+    .await;
+    page.js(
+        "document.querySelectorAll('details.event-details').forEach(d => { d.open = true; }); const target = Array.from(document.querySelectorAll('.event-card')).find(el => el.innerText.includes('一部失敗') || el.innerText.includes('サービス登録: Example Cloud')); target?.scrollIntoView({ block: 'start' });",
         json!(null),
     )
     .await;
     assert_no_horizontal_overflow(&page, "375x812 light history").await;
     maybe_capture(&page, "history-375-light.png").await;
+
+    page.look("dark", 375, 812).await;
+    set_theme(&page, "dark").await;
+    assert_no_horizontal_overflow(&page, "375x812 dark history").await;
+    maybe_capture(&page, "history-375-dark.png").await;
 }
 
 async fn layout_320x640_and_keyboard(page: Arc<Page>, server: Arc<Server>) {
@@ -232,12 +267,22 @@ async fn layout_320x640_and_keyboard(page: Arc<Page>, server: Arc<Server>) {
     page.key("ArrowRight").await;
     page.until(
         "history tab selected via ArrowRight",
-        "return document.getElementById('tab-history')?.getAttribute('aria-selected') === 'true';",
+        "return document.getElementById('tab-history')?.getAttribute('aria-selected') === 'true' && document.body.innerText.includes('サービス登録');",
+        json!(null),
+    )
+    .await;
+    page.js(
+        "document.querySelectorAll('details.event-details').forEach(d => { d.open = true; }); const target = Array.from(document.querySelectorAll('.event-card')).find(el => el.innerText.includes('一部失敗') || el.innerText.includes('サービス登録: Example Cloud')); target?.scrollIntoView({ block: 'start' });",
         json!(null),
     )
     .await;
     assert_no_horizontal_overflow(&page, "320x640 light history").await;
     maybe_capture(&page, "history-320-light.png").await;
+
+    page.look("dark", 320, 640).await;
+    set_theme(&page, "dark").await;
+    assert_no_horizontal_overflow(&page, "320x640 dark history").await;
+    maybe_capture(&page, "history-320-dark.png").await;
 
     // Open and close shortcut dialog via button + Escape
     page.js(

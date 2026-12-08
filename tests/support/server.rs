@@ -105,13 +105,38 @@ fn sample_documents_json() -> serde_json::Value {
             "summary": "5月分水道料金",
             "created_at": "2026-05-09T09:00:00Z",
             "updated_at": "2026-05-09T09:00:00Z"
+        },
+        {
+            "id": 77,
+            "source_filename": "bank_open.pdf",
+            "display_name": "クラウド銀行_口座開設のご案内.pdf",
+            "doc_type": "account_opening",
+            "doc_nature": "information",
+            "payment_status": "not_applicable",
+            "payment_method": "unknown",
+            "due_date": null,
+            "amount": null,
+            "issuer": "クラウド銀行",
+            "summary": "口座開設完了のお知らせ",
+            "created_at": "2026-05-10T02:00:00Z",
+            "updated_at": "2026-05-10T02:00:00Z"
         }
     ])
 }
 
 async fn start_mock_downstream() -> String {
     let router = Router::new()
+        .route("/api/health", get(|| async { Json(json!({"status": "ok"})) }))
         .route("/api/runway", get(|| async { Json(sample_runway_json()) }))
+        .route(
+            "/api/services",
+            axum::routing::post(|| async {
+                (
+                    axum::http::StatusCode::CREATED,
+                    Json(json!({"id": 55, "name": "Example Cloud", "source": "Gmail (2026-05)"})),
+                )
+            }),
+        )
         .route(
             "/api/accounts",
             get(|| async {
@@ -191,68 +216,151 @@ pub struct Server {
     _dir: tempfile::TempDir,
 }
 
+fn seed_test_db(db_path: &std::path::Path) {
+    let store = Store::open(db_path).unwrap();
+    let ev_id = store
+        .create_event(
+            "gmail_message",
+            "gmail",
+            Some("gmail:msg:e2e-card-1@vpass.ne.jp"),
+            "クレカ速報登録: Visa加盟店（¥4,980）",
+            &json!({
+                "message_id": "e2e-card-1@vpass.ne.jp",
+                "from": "info@vpass.ne.jp",
+                "from_domain": "vpass.ne.jp",
+                "subject": "【三井住友カード】ご利用のお知らせ",
+                "classification_kind": "card_spend_alert",
+                "classification_source": "deterministic"
+            }),
+            "succeeded",
+        )
+        .unwrap();
+    let aid = store
+        .upsert_action(
+            ev_id,
+            "tx:upsert:gmail:msg:e2e-card-1@vpass.ne.jp",
+            "money_ledger",
+            "tx_upsert",
+            &json!({"amount_yen": 4980}),
+        )
+        .unwrap();
+    store
+        .mark_action_succeeded(aid, Some("101"), Some(&json!({"id": 101})))
+        .unwrap();
+    store
+        .save_gmail_message(&NewGmailMessageRecord {
+            message_id: "e2e-card-1@vpass.ne.jp",
+            mailbox: "INBOX",
+            uidvalidity: 1,
+            uid: 1,
+            from_address: "info@vpass.ne.jp",
+            from_domain: "vpass.ne.jp",
+            subject: "【三井住友カード】ご利用のお知らせ",
+            received_at: "2026-05-10T01:00:00Z",
+            body_text: "ご利用日: 2026/05/10\nご利用先: Visa加盟店\nご利用金額: 4,980円",
+            attachments_json: &json!([]),
+            classification_kind: "card_spend_alert",
+            classification_source: "deterministic",
+            classification_json: &json!({}),
+            event_id: Some(ev_id),
+        })
+        .unwrap();
+    store
+        .flag_stale_account_with_kind(
+            "auじぶん銀行",
+            "stale_balance",
+            "【auじぶん銀行】入金のお知らせ（金額伏せ字）",
+        )
+        .unwrap();
+    seed_service_ledger_events(&store);
+}
+
+fn seed_service_ledger_events(store: &Store) {
+    let reg_ev_id = store
+        .create_event(
+            "gmail_message",
+            "gmail",
+            Some("gmail:msg:e2e-reg-1@example-cloud.jp"),
+            "サービス登録: Example Cloud",
+            &json!({
+                "message_id": "e2e-reg-1@example-cloud.jp",
+                "from": "noreply@example-cloud.jp",
+                "from_domain": "example-cloud.jp",
+                "subject": "【Example Cloud】会員登録完了のお知らせ",
+                "classification_kind": "service_registration",
+                "classification_source": "deterministic"
+            }),
+            "succeeded",
+        )
+        .unwrap();
+    let reg_aid = store
+        .upsert_action(
+            reg_ev_id,
+            "service:upsert:gmail:msg:e2e-reg-1@example-cloud.jp",
+            "service_ledger",
+            "service_upsert",
+            &json!({
+                "name": "Example Cloud",
+                "website_url": "https://app.example-cloud.jp",
+                "source": "Gmail (2026-05)"
+            }),
+        )
+        .unwrap();
+    store
+        .mark_action_succeeded(reg_aid, Some("55"), Some(&json!({"id": 55})))
+        .unwrap();
+    store
+        .save_gmail_message(&NewGmailMessageRecord {
+            message_id: "e2e-reg-1@example-cloud.jp",
+            mailbox: "INBOX",
+            uidvalidity: 1,
+            uid: 2,
+            from_address: "noreply@example-cloud.jp",
+            from_domain: "example-cloud.jp",
+            subject: "【Example Cloud】会員登録完了のお知らせ",
+            received_at: "2026-05-10T02:00:00Z",
+            body_text: "会員登録が完了しました。\nhttps://app.example-cloud.jp/welcome?token=secret",
+            attachments_json: &json!([]),
+            classification_kind: "service_registration",
+            classification_source: "deterministic",
+            classification_json: &json!({}),
+            event_id: Some(reg_ev_id),
+        })
+        .unwrap();
+
+    let poll_ev_id = store
+        .create_event(
+            "shoebox_poll",
+            "shoebox",
+            None,
+            "書面同期完了（対象 1 件 / 成功 0 / 失敗 1）",
+            &json!({"document_count": 1}),
+            "partial_failure",
+        )
+        .unwrap();
+    let poll_aid = store
+        .upsert_action(
+            poll_ev_id,
+            "service:upsert:shoebox:doc:77",
+            "service_ledger",
+            "service_upsert",
+            &json!({
+                "name": "クラウド銀行",
+                "source": "shoebox (書類 #77)"
+            }),
+        )
+        .unwrap();
+    store
+        .mark_action_failed(poll_aid, "service-ledger HTTP 503 Service Unavailable")
+        .unwrap();
+}
+
 impl Server {
     pub async fn start() -> Self {
         let downstream = start_mock_downstream().await;
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("home-butler.db");
-        {
-            let store = Store::open(&db_path).unwrap();
-            let ev_id = store
-                .create_event(
-                    "gmail_message",
-                    "gmail",
-                    Some("gmail:msg:e2e-card-1@vpass.ne.jp"),
-                    "クレカ速報登録: Visa加盟店（¥4,980）",
-                    &json!({
-                        "message_id": "e2e-card-1@vpass.ne.jp",
-                        "from": "info@vpass.ne.jp",
-                        "from_domain": "vpass.ne.jp",
-                        "subject": "【三井住友カード】ご利用のお知らせ",
-                        "classification_kind": "card_spend_alert",
-                        "classification_source": "deterministic"
-                    }),
-                    "succeeded",
-                )
-                .unwrap();
-            let aid = store
-                .upsert_action(
-                    ev_id,
-                    "tx:upsert:gmail:msg:e2e-card-1@vpass.ne.jp",
-                    "money_ledger",
-                    "tx_upsert",
-                    &json!({"amount_yen": 4980}),
-                )
-                .unwrap();
-            store
-                .mark_action_succeeded(aid, Some("101"), Some(&json!({"id": 101})))
-                .unwrap();
-            store
-                .save_gmail_message(&NewGmailMessageRecord {
-                    message_id: "e2e-card-1@vpass.ne.jp",
-                    mailbox: "INBOX",
-                    uidvalidity: 1,
-                    uid: 1,
-                    from_address: "info@vpass.ne.jp",
-                    from_domain: "vpass.ne.jp",
-                    subject: "【三井住友カード】ご利用のお知らせ",
-                    received_at: "2026-05-10T01:00:00Z",
-                    body_text: "ご利用日: 2026/05/10\nご利用先: Visa加盟店\nご利用金額: 4,980円",
-                    attachments_json: &json!([]),
-                    classification_kind: "card_spend_alert",
-                    classification_source: "deterministic",
-                    classification_json: &json!({}),
-                    event_id: Some(ev_id),
-                })
-                .unwrap();
-            store
-                .flag_stale_account_with_kind(
-                    "auじぶん銀行",
-                    "stale_balance",
-                    "【auじぶん銀行】入金のお知らせ（金額伏せ字）",
-                )
-                .unwrap();
-        }
+        seed_test_db(&db_path);
         let log = dir.path().join("server.log");
         for _ in 0..TRIES {
             let port = free_port();
@@ -263,6 +371,7 @@ impl Server {
                 .env("MONEY_LEDGER_URL", &downstream)
                 .env("TODO_LIST_URL", &downstream)
                 .env("SHOEBOX_URL", &downstream)
+                .env("SERVICE_LEDGER_URL", &downstream)
                 .env("LOG_LEVEL", "info")
                 .stdout(File::create(&log).unwrap())
                 .stderr(Stdio::null())

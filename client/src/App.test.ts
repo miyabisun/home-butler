@@ -14,6 +14,7 @@ const sampleDashboard: DashboardResponse = {
     money_ledger: "ok",
     todo_list: "ok",
     shoebox: "ok",
+    service_ledger: "ok",
   },
   gmail_enabled: true,
   runway: {
@@ -138,6 +139,61 @@ const sampleDashboard: DashboardResponse = {
         },
       ],
     },
+    {
+      id: 3,
+      event_type: "gmail_message",
+      source: "gmail",
+      dedup_key: "gmail:msg:reg-1@example-cloud.jp",
+      summary: "サービス登録: Example Cloud",
+      payload_json: {
+        from: "noreply@example-cloud.jp",
+        subject: "【Example Cloud】会員登録完了のお知らせ",
+        classification_kind: "service_registration",
+      },
+      status: "succeeded",
+      created_at: "2026-05-10T02:00:00Z",
+      updated_at: "2026-05-10T02:00:00Z",
+      actions: [
+        {
+          id: 30,
+          event_id: 3,
+          action_key: "service:upsert:gmail:msg:reg-1@example-cloud.jp",
+          target_service: "service_ledger",
+          action_type: "service_upsert",
+          status: "succeeded",
+          remote_id: "55",
+          error_message: null,
+          attempts: 1,
+          created_at: "2026-05-10T02:00:00Z",
+          updated_at: "2026-05-10T02:00:00Z",
+        },
+      ],
+    },
+    {
+      id: 4,
+      event_type: "shoebox_poll",
+      source: "shoebox",
+      dedup_key: null,
+      summary: "書面同期完了（対象 1 件 / 成功 0 / 失敗 1）",
+      status: "partial_failure",
+      created_at: "2026-05-10T03:00:00Z",
+      updated_at: "2026-05-10T03:00:00Z",
+      actions: [
+        {
+          id: 40,
+          event_id: 4,
+          action_key: "service:upsert:shoebox:doc:77",
+          target_service: "service_ledger",
+          action_type: "service_upsert",
+          status: "failed",
+          remote_id: null,
+          error_message: "service-ledger HTTP 503 Service Unavailable",
+          attempts: 1,
+          created_at: "2026-05-10T03:00:00Z",
+          updated_at: "2026-05-10T03:00:00Z",
+        },
+      ],
+    },
   ],
   stale_accounts: [
     {
@@ -184,6 +240,21 @@ describe("App dashboard and history flows", () => {
             { status: 200, headers: { "content-type": "application/json" } },
           );
         }
+        if (url === "/api/events/3/rerun" && init?.method === "POST") {
+          return new Response(
+            JSON.stringify(sampleDashboard.recent_events[2]),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url === "/api/events/4/retry" && init?.method === "POST") {
+          return new Response(
+            JSON.stringify({
+              ...sampleDashboard.recent_events[3],
+              status: "succeeded",
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
         if (url === "/api/sync/gmail" && init?.method === "POST") {
           return new Response(JSON.stringify({ enabled: true, processed: 0 }), {
             status: 200,
@@ -211,9 +282,13 @@ describe("App dashboard and history flows", () => {
     await fireEvent.click(historyTab);
 
     expect(await screen.findByText("クレカ速報")).toBeTruthy();
+    expect(await screen.findByText("サービス登録")).toBeTruthy();
+    expect(
+      screen.getAllByText("service-ledger / サービス登録").length,
+    ).toBeGreaterThanOrEqual(2);
 
-    const retryBtn = await screen.findByRole("button", { name: "再試行" });
-    await fireEvent.click(retryBtn);
+    const retryBtns = await screen.findAllByRole("button", { name: "再試行" });
+    await fireEvent.click(retryBtns[0]);
 
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith("/api/events/1/retry", {
@@ -221,16 +296,38 @@ describe("App dashboard and history flows", () => {
       });
     });
 
-    const rerunBtn = (await screen.findByRole("button", {
-      name: "再実行",
-    })) as HTMLButtonElement;
     await waitFor(() => {
-      expect(rerunBtn.disabled).toBe(false);
+      expect((retryBtns[1] as HTMLButtonElement).disabled).toBe(false);
     });
-    await fireEvent.click(rerunBtn);
+    await fireEvent.click(retryBtns[1]);
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith("/api/events/4/retry", {
+        method: "POST",
+      });
+    });
+
+    const rerunBtns = (await screen.findAllByRole("button", {
+      name: "再実行",
+    })) as HTMLButtonElement[];
+    await waitFor(() => {
+      expect(rerunBtns[0].disabled).toBe(false);
+    });
+    await fireEvent.click(rerunBtns[0]);
 
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith("/api/events/2/rerun", {
+        method: "POST",
+      });
+    });
+
+    await waitFor(() => {
+      expect(rerunBtns[1].disabled).toBe(false);
+    });
+    await fireEvent.click(rerunBtns[1]);
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith("/api/events/3/rerun", {
         method: "POST",
       });
     });

@@ -650,6 +650,7 @@ pub enum TargetService {
     MoneyLedger,
     TodoList,
     Shoebox,
+    ServiceLedger,
     MarketData,
 }
 
@@ -660,9 +661,180 @@ impl TargetService {
             Self::MoneyLedger => "money_ledger",
             Self::TodoList => "todo_list",
             Self::Shoebox => "shoebox",
+            Self::ServiceLedger => "service_ledger",
             Self::MarketData => "market_data",
         }
     }
+}
+
+/// Normalizes an external `http(s)` URL to a `scheme://host` origin (stripping path, query,
+/// fragment, and default ports) while rejecting credentials, control characters, and private hosts.
+#[must_use]
+pub fn normalize_service_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let (raw_scheme, rest) = trimmed.split_once("://")?;
+    let scheme = if raw_scheme.eq_ignore_ascii_case("https") {
+        "https"
+    } else if raw_scheme.eq_ignore_ascii_case("http") {
+        "http"
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host_raw, port_raw) = if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        (&authority[..=end], &authority[end + 1..])
+    } else if let Some((h, _)) = authority.split_once(':') {
+        (h, &authority[h.len()..])
+    } else {
+        (authority, "")
+    };
+    let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host == "[::1]"
+        || host.starts_with("10.")
+        || host.starts_with("192.168.")
+        || host.starts_with("169.254.")
+    {
+        return None;
+    }
+    if !port_raw.is_empty() {
+        let port = port_raw.strip_prefix(':')?;
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    // Strip path, query, fragment, and port to keep strictly `scheme://host` origin.
+    Some(format!("{scheme}://{host}"))
+}
+
+/// Sanitizes a service name for `service-ledger` (single-line, trimmed, max 200 chars).
+#[must_use]
+pub fn sanitize_service_name(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed: String = collapsed.trim().chars().take(200).collect();
+    let trimmed = trimmed.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Derives a service name from a `shoebox` document (`issuer` first, then `display_name`).
+#[must_use]
+pub fn derive_shoebox_service_name(doc: &ShoeboxDocument) -> Option<String> {
+    if let Some(issuer) = doc.issuer.as_deref().and_then(sanitize_service_name) {
+        return Some(issuer);
+    }
+    let raw_display = doc
+        .display_name
+        .as_deref()
+        .and_then(sanitize_service_name)?;
+    let stem = strip_document_extension(&raw_display);
+    let mut candidate = stem.trim().to_owned();
+    let noise_tokens = [
+        "アカウント開設のご案内",
+        "アカウント開設通知書",
+        "アカウント開設通知",
+        "アカウント開設",
+        "口座開設のご案内",
+        "口座開設通知書",
+        "口座開設通知",
+        "口座開設",
+        "初期パスワードのご案内",
+        "初期パスワード通知書",
+        "初期パスワード",
+        "ログイン情報のご案内",
+        "ログイン情報",
+        "会員登録完了のお知らせ",
+        "会員登録のご案内",
+        "会員登録",
+        "のご案内",
+        "のお知らせ",
+        "通知書",
+    ];
+    for token in noise_tokens {
+        candidate = candidate.replace(token, " ");
+    }
+    let stripped = candidate.trim_matches(|c: char| {
+        matches!(
+            c,
+            ' ' | '_'
+                | '-'
+                | '　'
+                | '・'
+                | '：'
+                | ':'
+                | '/'
+                | '（'
+                | '）'
+                | '('
+                | ')'
+                | '【'
+                | '】'
+        )
+    });
+    if let Some(name) = sanitize_service_name(stripped) {
+        return Some(name);
+    }
+    sanitize_service_name(stem)
+}
+
+fn strip_document_extension(name: &str) -> &str {
+    for ext in [".pdf", ".jpg", ".jpeg", ".png", ".webp"] {
+        if name.len() > ext.len() && name[name.len() - ext.len()..].eq_ignore_ascii_case(ext) {
+            return &name[..name.len() - ext.len()];
+        }
+    }
+    name
+}
+
+/// Builds a strictly allowlisted `POST /api/services` payload for `service-ledger`.
+/// Never includes secrets, credentials, notes, address fields, or document full text.
+#[must_use]
+pub fn build_service_upsert_payload(
+    name: &str,
+    website_url: Option<&str>,
+    source: &str,
+) -> Option<Value> {
+    let clean_name = sanitize_service_name(name)?;
+    let clean_source: String = source
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(1000)
+        .collect();
+    if clean_source.is_empty() {
+        return None;
+    }
+    let mut payload = json!({
+        "name": clean_name,
+        "source": clean_source,
+    });
+    if let Some(origin) = website_url.and_then(normalize_service_origin) {
+        payload["website_url"] = json!(origin);
+    }
+    Some(payload)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -679,11 +851,29 @@ pub fn plan_shoebox_document_actions(
     doc: &ShoeboxDocument,
     shoebox_base_url: &str,
 ) -> Vec<PlannedAction> {
-    if doc.payment_status.eq_ignore_ascii_case("paid") {
-        return Vec::new();
+    let ext_key = format!("shoebox:doc:{}", doc.id);
+    let mut actions = Vec::new();
+
+    if doc.doc_type.eq_ignore_ascii_case("account_opening")
+        && let Some(service_name) = derive_shoebox_service_name(doc)
+        && let Some(payload) = build_service_upsert_payload(
+            &service_name,
+            None,
+            &format!("shoebox (書類 #{})", doc.id),
+        )
+    {
+        actions.push(PlannedAction {
+            action_key: format!("service:upsert:{ext_key}"),
+            target_service: TargetService::ServiceLedger,
+            action_type: "service_upsert".to_owned(),
+            request_json: payload,
+        });
     }
 
-    let ext_key = format!("shoebox:doc:{}", doc.id);
+    if doc.payment_status.eq_ignore_ascii_case("paid") {
+        return actions;
+    }
+
     let view_url = format!("{}/?doc={}", shoebox_base_url.trim_end_matches('/'), doc.id);
     let label = doc.label();
     let valid_due = doc
@@ -692,8 +882,6 @@ pub fn plan_shoebox_document_actions(
         .filter(|d| parse_date_prefix(d).is_some())
         .map(|d| d[..10].to_owned());
     let positive_amount = doc.amount.filter(|&a| a > 0);
-
-    let mut actions = Vec::new();
 
     if doc.doc_nature.eq_ignore_ascii_case("payment_request") {
         let title = match positive_amount {
@@ -1236,6 +1424,89 @@ mod tests {
             actions[0].request_json["payment_method"],
             json!("auto_debit")
         );
+    }
+
+    #[test]
+    fn plan_shoebox_document_actions_routes_account_opening_to_service_ledger() {
+        let doc_with_issuer = ShoeboxDocument {
+            id: 77,
+            source_filename: "scan.pdf".to_owned(),
+            display_name: Some("サンプル証券_口座開設のご案内.pdf".to_owned()),
+            doc_type: "account_opening".to_owned(),
+            doc_nature: "information".to_owned(),
+            payment_status: "not_applicable".to_owned(),
+            payment_method: "unknown".to_owned(),
+            due_date: None,
+            amount: None,
+            issuer: Some("サンプル証券".to_owned()),
+            summary: Some("初期パスワード: SecretPass123!".to_owned()),
+            created_at: "2026-05-10T00:00:00Z".to_owned(),
+            updated_at: Some("2026-05-10T00:00:00Z".to_owned()),
+        };
+        let actions = plan_shoebox_document_actions(&doc_with_issuer, "http://shoebox.local:5001");
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].target_service, TargetService::ServiceLedger);
+        assert_eq!(actions[0].action_type, "service_upsert");
+        assert_eq!(actions[0].action_key, "service:upsert:shoebox:doc:77");
+        assert_eq!(
+            actions[0].request_json,
+            json!({
+                "name": "サンプル証券",
+                "source": "shoebox (書類 #77)",
+            })
+        );
+        assert!(
+            !actions[0]
+                .request_json
+                .to_string()
+                .contains("SecretPass123"),
+            "summary or initial password must never leak into service-ledger payload"
+        );
+
+        let doc_from_display_name = ShoeboxDocument {
+            id: 78,
+            issuer: None,
+            display_name: Some("クラウド銀行_口座開設のご案内.pdf".to_owned()),
+            payment_status: "paid".to_owned(),
+            ..doc_with_issuer
+        };
+        let actions2 =
+            plan_shoebox_document_actions(&doc_from_display_name, "http://shoebox.local:5001");
+        assert_eq!(actions2.len(), 1);
+        assert_eq!(actions2[0].request_json["name"], json!("クラウド銀行"));
+        assert_eq!(
+            actions2[0].request_json["source"],
+            json!("shoebox (書類 #78)")
+        );
+    }
+
+    #[test]
+    fn normalize_service_origin_strips_path_query_fragment_and_blocks_unsafe_urls() {
+        assert_eq!(
+            normalize_service_origin(
+                "https://App.Example.COM/activate?token=secret123&pw=abc#done"
+            ),
+            Some("https://app.example.com".to_owned())
+        );
+        assert_eq!(
+            normalize_service_origin("http://example.jp:8080/login?code=999"),
+            Some("http://example.jp".to_owned())
+        );
+        for unsafe_url in [
+            "",
+            "javascript:alert(1)",
+            "https://user:pass@example.com/login",
+            "http://127.0.0.1:5010/api/services",
+            "http://localhost/admin",
+            "http://192.168.1.10/login",
+            "https://example.com\n/evil",
+        ] {
+            assert_eq!(
+                normalize_service_origin(unsafe_url),
+                None,
+                "unsafe URL must be rejected: {unsafe_url}"
+            );
+        }
     }
 
     #[test]

@@ -3,11 +3,15 @@
 //! (`money-ledger`, `shoebox`, `todo-list`).
 #![allow(clippy::unwrap_used)]
 
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use axum::{
     Json, Router,
     extract::{Multipart, Path, State},
+    http::StatusCode,
     routing::{get, patch, post},
 };
 use base64::Engine as _;
@@ -62,6 +66,8 @@ struct MockDownstreamState {
     shoebox_uploads: Vec<(String, String, String)>,
     moneytree_imports: Vec<String>,
     llm_requests: Vec<Value>,
+    services: Vec<(i64, Value)>,
+    service_fail_503: Arc<AtomicBool>,
 }
 
 async fn handle_upsert_tx(
@@ -730,4 +736,296 @@ async fn full_gmail_pipeline_covers_all_patterns_dedup_cursor_and_rerun() {
         .await
         .expect("rerun event");
     assert_eq!(rerun.event.status, "succeeded", "rerun must succeed");
+}
+
+async fn handle_service_upsert(
+    State(st): State<SharedDownstream>,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let mut g = st.lock().unwrap();
+    if g.service_fail_503.load(Ordering::SeqCst) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "service-ledger unavailable", "code": "unavailable"})),
+        );
+    }
+    let name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    if let Some((existing_id, _)) = g.services.iter().find(|(_, existing)| {
+        existing
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|n| n.trim().to_lowercase() == name)
+    }) {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "duplicate",
+                "code": "duplicate",
+                "existing_id": existing_id,
+            })),
+        );
+    }
+    let next_id = i64::try_from(g.services.len() + 1).unwrap_or(1);
+    let mut stored = body;
+    stored["id"] = json!(next_id);
+    g.services.push((next_id, stored.clone()));
+    (StatusCode::CREATED, Json(stored))
+}
+
+async fn handle_service_llm(
+    State(st): State<SharedDownstream>,
+    Json(req): Json<Value>,
+) -> Json<Value> {
+    st.lock().unwrap().llm_requests.push(req);
+    let content = json!({
+        "kind": "service_registration",
+        "service_name": "LLM Cloud Storage",
+        "website_url": "https://Console.Llm-Cloud.JP/setup?token=LLM_SECRET#step1",
+        "amount_masked": false
+    })
+    .to_string();
+    Json(json!({"choices": [{"message": {"content": content}}]}))
+}
+
+async fn start_service_ledger_mock_downstream() -> (String, SharedDownstream, Arc<AtomicBool>) {
+    let ds = Arc::new(Mutex::new(MockDownstreamState::default()));
+    let fail_503 = Arc::clone(&ds.lock().unwrap().service_fail_503);
+
+    let router = Router::new()
+        .route(
+            "/api/health",
+            get(|| async { Json(json!({"status": "ok"})) }),
+        )
+        .route(
+            "/api/accounts",
+            get(|| async {
+                Json(json!([
+                    {"id": 1, "name": "生活費口座", "kind": "bank", "institution": "auじぶん銀行"},
+                    {"id": 2, "name": "SBI証券口座", "kind": "securities", "institution": "SBI証券"}
+                ]))
+            }),
+        )
+        .route(
+            "/api/runway",
+            get(|| async {
+                Json(json!({
+                    "total_bank_cash_yen": 200_000,
+                    "scheduled_bills_yen": 0,
+                    "unbilled_card_spend_yen": 0,
+                    "total_unpaid_debt_yen": 0,
+                    "free_cash_yen": 200_000,
+                    "last_reconciled_at": "2026-05-09T00:00:00Z",
+                    "bank_runways": [],
+                    "manual_bills": []
+                }))
+            }),
+        )
+        .route(
+            "/api/bills",
+            get(|| async { Json(json!([])) }).post(
+                |State(st): State<SharedDownstream>, Json(mut body): Json<Value>| async move {
+                    let mut g = st.lock().unwrap();
+                    body["id"] = json!(g.bills.len() + 1);
+                    g.bills.push(body.clone());
+                    Json(body)
+                },
+            ),
+        )
+        .route(
+            "/api/todos",
+            get(|| async { Json(json!([])) })
+                .post(|| async { Json(json!({"id": "todo-1", "title": "t", "body": ""})) }),
+        )
+        .route("/api/transactions", post(handle_upsert_tx))
+        .route(
+            "/api/holdings/trade",
+            post(
+                |State(st): State<SharedDownstream>, Json(body): Json<Value>| async move {
+                    st.lock().unwrap().trades.push(body.clone());
+                    Json(json!({"ok": true}))
+                },
+            ),
+        )
+        .route("/api/services", post(handle_service_upsert))
+        .route("/v1/chat/completions", post(handle_service_llm))
+        .with_state(Arc::clone(&ds));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (format!("http://{addr}"), ds, fail_503)
+}
+
+fn build_service_registration_test_emails() -> Vec<(u32, Vec<u8>)> {
+    vec![
+        (
+            1,
+            plain_mail(
+                "reg-1@example-cloud.jp",
+                "\"Example Cloud\" <noreply@example-cloud.jp>",
+                "【Example Cloud】会員登録完了のお知らせ",
+                "会員登録が完了しました。\n初期パスワード: MySecretPass!99\nhttps://app.example-cloud.jp/activate?token=SECRET_TOKEN_XYZ#done",
+            ),
+        ),
+        (
+            2,
+            plain_mail(
+                "reg-2@example-cloud.jp",
+                "\"Example Cloud\" <noreply@example-cloud.jp>",
+                "【Example Cloud】アカウント開設のお知らせ",
+                "アカウント開設が完了しました。\nhttps://app.example-cloud.jp/login?next=/home",
+            ),
+        ),
+        (
+            3,
+            plain_mail(
+                "llm-reg@llm-cloud.jp",
+                "support@llm-cloud.jp",
+                "LLM Cloud Storage へようこそ",
+                "ストレージプランのご利用準備が整いました。",
+            ),
+        ),
+        (
+            4,
+            plain_mail(
+                "bill-1@tepco.co.jp",
+                "東京電力 <info@tepco.co.jp>",
+                "ご請求金額確定のご案内",
+                "ご請求金額: 8,400円\n引落日: 2026/05/27",
+            ),
+        ),
+        (
+            5,
+            plain_mail(
+                "bank-1@jibunbank.co.jp",
+                "auじぶん銀行 <info@jibunbank.co.jp>",
+                "【auじぶん銀行】入金のお知らせ",
+                "入金がありました。金額: 50,000円",
+            ),
+        ),
+        (
+            6,
+            plain_mail(
+                "sec-1@sbisec.co.jp",
+                "SBI証券 <info@sbisec.co.jp>",
+                "約定通知のお知らせ（投資信託）",
+                "約定日: 2026/05/10\n銘柄コード: 0331418A\n銘柄名: 全世界株式\n約定数量: 1,000口\n買付が完了しました。",
+            ),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn gmail_service_registration_and_confirmed_service_enrichment_with_409_and_retry() {
+    let (base_url, ds, fail_503) = start_service_ledger_mock_downstream().await;
+    let imap_messages = Arc::new(Mutex::new(build_service_registration_test_emails()));
+    let imap_addr = start_mock_imap_server(Arc::clone(&imap_messages), 9002).await;
+
+    let store = Arc::new(Store::open_in_memory().expect("in-memory db"));
+    let cfg = Config {
+        money_ledger_url: Some(base_url.clone()),
+        todo_list_url: Some(base_url.clone()),
+        shoebox_url: Some(base_url.clone()),
+        service_ledger_url: Some(base_url.clone()),
+        gmail_imap_host: imap_addr.clone(),
+        gmail_user: Some("test@gmail.com".to_owned()),
+        gmail_app_password: Some("test-app-pw".to_owned()),
+        llm_api_base: Some(format!("{base_url}/v1")),
+        ..Config::default()
+    };
+    let fixed_now = parse_timestamp_or_date("2026-05-10T02:00:00Z").unwrap();
+    let orch = Orchestrator::with_clock(
+        Arc::clone(&store),
+        cfg,
+        Arc::new(NoopQuotes),
+        Arc::new(move || fixed_now),
+    )
+    .expect("orchestrator")
+    .with_gmail_fetcher(Arc::new(ImapGmailFetcher::new_plain(
+        imap_addr,
+        "test@gmail.com".to_owned(),
+        "test-app-pw".to_owned(),
+    )));
+
+    let sync = orch.sync_gmail().await.expect("gmail sync");
+    assert_eq!(sync.processed, 6);
+    assert_eq!(sync.failed, 0, "409 duplicate must be idempotent success");
+
+    {
+        let g = ds.lock().unwrap();
+        let names: Vec<&str> = g
+            .services
+            .iter()
+            .filter_map(|(_, v)| v.get("name").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "Example Cloud",
+                "LLM Cloud Storage",
+                "東京電力",
+                "auじぶん銀行",
+                "SBI証券"
+            ]
+        );
+        assert_eq!(
+            g.services[0].1["website_url"],
+            json!("https://app.example-cloud.jp")
+        );
+        assert_eq!(g.services[0].1["source"], json!("Gmail (2026-05)"));
+        assert_eq!(
+            g.services[1].1["website_url"],
+            json!("https://console.llm-cloud.jp")
+        );
+        let all_json = serde_json::to_string(&g.services).unwrap();
+        assert!(!all_json.contains("SECRET_TOKEN_XYZ"));
+        assert!(!all_json.contains("MySecretPass!99"));
+        assert!(!all_json.contains("LLM_SECRET"));
+    }
+
+    // 7. Temporary 503 outage on service-ledger -> fails, then retry_event recovers
+    fail_503.store(true, Ordering::SeqCst);
+    imap_messages.lock().unwrap().push((
+        7,
+        plain_mail(
+            "reg-retry@retry-svc.jp",
+            "\"Retry Service\" <noreply@retry-svc.jp>",
+            "【Retry Service】ご契約開始のお知らせ",
+            "ご契約開始となりました。https://portal.retry-svc.jp/start?code=9999",
+        ),
+    ));
+    let sync2 = orch.sync_gmail().await.expect("gmail sync during 503");
+    assert_eq!(sync2.processed, 1);
+    assert_eq!(sync2.failed, 1);
+    let failed_ev_id = sync2.event_ids[0];
+
+    fail_503.store(false, Ordering::SeqCst);
+    let retried = orch
+        .retry_event(failed_ev_id)
+        .await
+        .expect("retry failed gmail service_upsert");
+    assert_eq!(retried.event.status, "succeeded");
+    assert!(
+        ds.lock()
+            .unwrap()
+            .services
+            .iter()
+            .any(|(_, v)| v["name"] == json!("Retry Service")
+                && v["website_url"] == json!("https://portal.retry-svc.jp")),
+        "retry must register Retry Service with origin-only URL"
+    );
+
+    // Rerun on the same Gmail event remains idempotent (409 duplicate -> succeeded)
+    let rerun = orch
+        .rerun_event(failed_ev_id)
+        .await
+        .expect("rerun service_registration event");
+    assert_eq!(rerun.event.status, "succeeded");
 }

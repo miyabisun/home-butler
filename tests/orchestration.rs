@@ -66,6 +66,11 @@ struct MockState {
     shoebox_docs: Mutex<Vec<ShoeboxDocument>>,
     shoebox_last_updated_since: Mutex<Option<String>>,
     shoebox_uploads: Mutex<Vec<RecordedShoeboxUpload>>,
+
+    // Service-ledger state
+    service_post_calls: AtomicUsize,
+    service_fail_503: AtomicBool,
+    services: Mutex<Vec<(i64, Value)>>,
 }
 
 async fn spawn_mock_services(state: Arc<MockState>) -> (String, String, String) {
@@ -1167,4 +1172,200 @@ async fn http_ingest_rejects_empty_over_limit_mixed_and_oversized_uploads_with_4
         0,
         "rejected uploads must never reach shoebox"
     );
+}
+
+fn service_ledger_mock_router(state: Arc<MockState>) -> Router {
+    Router::new()
+        .route(
+            "/api/health",
+            get(|| async { Json(json!({"status": "ok"})) }),
+        )
+        .route(
+            "/api/services",
+            post(
+                |State(s): State<Arc<MockState>>, Json(body): Json<Value>| async move {
+                    s.service_post_calls.fetch_add(1, Ordering::SeqCst);
+                    if s.service_fail_503.load(Ordering::SeqCst) {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error": "temporary outage", "code": "unavailable"})),
+                        );
+                    }
+                    let name = body
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_lowercase();
+                    let mut list = s
+                        .services
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some((existing_id, _)) = list.iter().find(|(_, existing)| {
+                        existing
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|n| n.trim().to_lowercase() == name)
+                    }) {
+                        return (
+                            StatusCode::CONFLICT,
+                            Json(json!({
+                                "error": "同じ名前または同じ Web サイトのサービスが登録済みです",
+                                "code": "duplicate",
+                                "existing_id": existing_id,
+                            })),
+                        );
+                    }
+                    let next_id = i64::try_from(list.len() + 1).unwrap_or(1);
+                    let mut stored = body;
+                    stored["id"] = json!(next_id);
+                    list.push((next_id, stored.clone()));
+                    (StatusCode::CREATED, Json(stored))
+                },
+            ),
+        )
+        .with_state(state)
+}
+
+fn make_account_opening_doc(
+    id: i64,
+    issuer: Option<&str>,
+    display_name: &str,
+    summary: Option<&str>,
+    updated_at: &str,
+) -> ShoeboxDocument {
+    ShoeboxDocument {
+        id,
+        source_filename: format!("doc_{id}.pdf"),
+        display_name: Some(display_name.to_owned()),
+        doc_type: "account_opening".to_owned(),
+        doc_nature: "information".to_owned(),
+        payment_status: "not_applicable".to_owned(),
+        payment_method: "unknown".to_owned(),
+        due_date: None,
+        amount: None,
+        issuer: issuer.map(str::to_owned),
+        summary: summary.map(str::to_owned),
+        created_at: "2026-05-10T01:00:00Z".to_owned(),
+        updated_at: Some(updated_at.to_owned()),
+    }
+}
+
+async fn setup_service_ledger_orchestrator(mock: &Arc<MockState>) -> Orchestrator {
+    let (ml, todo, sb) = spawn_mock_services(Arc::clone(mock)).await;
+    let sl = serve_router(service_ledger_mock_router(Arc::clone(mock))).await;
+    let store = Arc::new(Store::open_in_memory().expect("in-memory db"));
+    let cfg = Config {
+        money_ledger_url: Some(ml),
+        todo_list_url: Some(todo),
+        shoebox_url: Some(sb),
+        service_ledger_url: Some(sl),
+        ..Config::default()
+    };
+    let fixed_now = parse_timestamp_or_date("2026-05-10T10:00:00Z").expect("valid timestamp");
+    Orchestrator::with_clock(
+        store,
+        cfg,
+        Arc::new(StubQuotes),
+        Arc::new(move || fixed_now),
+    )
+    .expect("orchestrator")
+}
+
+#[tokio::test]
+async fn shoebox_account_opening_ingest_sync_duplicate_409_and_retry_503() {
+    let mock = Arc::new(MockState::default());
+    let orch = setup_service_ledger_orchestrator(&mock).await;
+
+    *mock
+        .shoebox_next_upload_doc
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(make_account_opening_doc(
+        201,
+        Some("サンプル銀行"),
+        "サンプル銀行_口座開設のご案内.pdf",
+        Some("初期パスワード: SecretPass999 口座番号: 1234567"),
+        "2026-05-10T01:00:00Z",
+    ));
+
+    let res = orch
+        .ingest_file(
+            b"%PDF-1.7\naccount opening".to_vec(),
+            Some("bank_open.pdf"),
+            "web",
+        )
+        .await
+        .expect("direct account_opening pdf ingest");
+    assert_eq!(res.status, "succeeded");
+    assert!(res.event.actions.iter().any(|a| {
+        a.target_service == "service_ledger"
+            && a.action_type == "service_upsert"
+            && a.status == "succeeded"
+            && a.remote_id.as_deref() == Some("1")
+    }));
+
+    {
+        let services = mock
+            .services
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(services.len(), 1);
+        assert_eq!(services[0].1["name"], json!("サンプル銀行"));
+        assert_eq!(services[0].1["source"], json!("shoebox (書類 #201)"));
+        let serialized = services[0].1.to_string();
+        assert!(!serialized.contains("SecretPass999"));
+        assert!(!serialized.contains("1234567"));
+        assert!(services[0].1.get("note").is_none());
+    }
+
+    *mock
+        .shoebox_docs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = vec![make_account_opening_doc(
+        201,
+        Some("サンプル銀行"),
+        "サンプル銀行_口座開設のご案内.pdf",
+        None,
+        "2026-05-10T02:00:00Z",
+    )];
+    let sync_dup = orch.sync_shoebox().await.expect("sync duplicate");
+    assert_eq!(sync_dup.actions_succeeded, 1);
+    assert_eq!(sync_dup.actions_failed, 0);
+    assert_eq!(
+        mock.services
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len(),
+        1
+    );
+
+    mock.shoebox_docs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(make_account_opening_doc(
+            202,
+            None,
+            "クラウド証券_口座開設通知書.pdf",
+            Some("PIN: 9876"),
+            "2026-05-10T03:00:00Z",
+        ));
+    mock.service_fail_503.store(true, Ordering::SeqCst);
+    let sync_fail = orch.sync_shoebox().await.expect("sync during 503");
+    assert_eq!(sync_fail.actions_failed, 1);
+    let fail_event_id = sync_fail.event_id.expect("event id");
+
+    mock.service_fail_503.store(false, Ordering::SeqCst);
+    let retried = orch
+        .retry_event(fail_event_id)
+        .await
+        .expect("retry failed service_upsert");
+    assert_eq!(retried.event.status, "succeeded");
+    let services = mock
+        .services
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_eq!(services.len(), 2);
+    assert_eq!(services[1].1["name"], json!("クラウド証券"));
+    assert_eq!(services[1].1["source"], json!("shoebox (書類 #202)"));
+    assert!(!services[1].1.to_string().contains("9876"));
 }

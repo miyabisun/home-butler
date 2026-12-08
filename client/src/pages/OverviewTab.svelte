@@ -149,7 +149,7 @@
         .length} 件
     </p>
     <p class="kpi-sub">
-      {#if dashboard.service_health.todo_list === "error" || dashboard.service_health.shoebox === "error"}
+      {#if dashboard.service_health.todo_list === "error" || dashboard.service_health.shoebox === "error" || dashboard.service_health.service_ledger === "error"}
         一部サービスへ接続できません
       {:else}
         連携サービス稼働中
@@ -358,7 +358,11 @@
               <span class="item-title">
                 {doc.issuer || doc.display_name || doc.source_filename}
               </span>
-              <span class="badge">{docNatureLabel(doc.doc_nature)}</span>
+              <span class="badge"
+                >{doc.doc_type === "account_opening"
+                  ? "アカウント開設"
+                  : docNatureLabel(doc.doc_nature)}</span
+              >
             </div>
             <div class="item-meta tabular-nums">
               {#if doc.amount !== null}

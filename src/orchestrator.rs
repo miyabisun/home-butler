@@ -103,6 +103,7 @@ pub struct ServiceHealth {
     pub money_ledger: String,
     pub todo_list: String,
     pub shoebox: String,
+    pub service_ledger: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1258,6 +1259,15 @@ impl Orchestrator {
             ("unconfigured".to_owned(), Vec::new())
         };
 
+        let service_ledger_health = if self.config().service_ledger_url.is_some() {
+            match self.clients.service_ledger_health().await {
+                Ok(_) => "ok".to_owned(),
+                Err(_) => "error".to_owned(),
+            }
+        } else {
+            "unconfigured".to_owned()
+        };
+
         let moneytree_sync_pending = open_todos
             .iter()
             .any(|t| t.external_key.as_deref() == Some(MONEYTREE_SYNC_EXTERNAL_KEY));
@@ -1269,6 +1279,7 @@ impl Orchestrator {
                 money_ledger: ml_health,
                 todo_list: todo_health,
                 shoebox: shoebox_health,
+                service_ledger: service_ledger_health,
             },
             gmail_enabled: self.gmail.is_some(),
             runway,
@@ -1289,6 +1300,11 @@ impl Orchestrator {
         let mut succeeded = 0usize;
         let mut failed = 0usize;
         for plan in planned {
+            if plan.target_service == TargetService::ServiceLedger
+                && self.config().service_ledger_url.is_none()
+            {
+                continue;
+            }
             let aid = self.store.upsert_action(
                 event_id,
                 &plan.action_key,
@@ -1375,6 +1391,19 @@ impl Orchestrator {
                 let val = serde_json::to_value(&summary).unwrap_or(Value::Null);
                 self.store
                     .mark_action_succeeded(action.id, None, Some(&val))
+                    .map_err(|e| e.to_string())
+            }
+            "service_upsert" => {
+                let res = self
+                    .clients
+                    .service_ledger_upsert(&action.request_json)
+                    .await?;
+                self.store
+                    .mark_action_succeeded(
+                        action.id,
+                        res.remote_id.as_deref(),
+                        Some(&res.response_json),
+                    )
                     .map_err(|e| e.to_string())
             }
             "tx_upsert" | "tx_enrich" | "holding_trade" => {

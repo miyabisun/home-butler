@@ -7,7 +7,8 @@ use crate::{
     db::{EventWithActions, NewGmailMessageRecord},
     domain::{
         DetectedFileKind, MoneyLedgerAccount, MoneyLedgerTransaction, TargetService,
-        detect_file_kind, format_yen, parse_date_prefix, plan_shoebox_document_actions, sha256_hex,
+        build_service_upsert_payload, detect_file_kind, format_yen, parse_date_prefix,
+        plan_shoebox_document_actions, sha256_hex,
     },
     email_classifier::{
         ClassificationSource, EmailClassification, classify_deterministic, validate_classification,
@@ -528,14 +529,19 @@ impl Orchestrator {
                     .await
             }
             EmailClassification::BankMovement { .. } => {
-                self.route_bank_movement(event_id, &ext_key, cls, evidence_url)
+                self.route_bank_movement(event_id, email, &ext_key, cls, evidence_url)
                     .await
             }
             EmailClassification::SecuritiesTrade { .. } => {
-                self.route_securities_trade(event_id, &ext_key, cls).await
+                self.route_securities_trade(event_id, email, &ext_key, cls)
+                    .await
             }
             EmailClassification::ImportantNotice { .. } => {
                 self.route_important_notice(event_id, &ext_key, cls, evidence_url)
+                    .await
+            }
+            EmailClassification::ServiceRegistration { .. } => {
+                self.route_service_registration(event_id, email, &ext_key, cls)
                     .await
             }
             EmailClassification::Ignore { reason } => {
@@ -737,9 +743,12 @@ impl Orchestrator {
             self.store()
                 .flag_stale_account_with_kind(key, "unconfirmed_bill", title)?;
             let (_, _, rem_failed) = self.maybe_issue_sync_reminder_for_event(event_id).await?;
+            let svc_failed = self
+                .maybe_upsert_confirmed_service(event_id, ext_key, issuer, &email.received_at)
+                .await?;
             return Ok((
                 format!("未確定請求到着（金額伏せ字・要突合）: {issuer}"),
-                rem_failed,
+                rem_failed || svc_failed,
             ));
         }
 
@@ -788,13 +797,19 @@ impl Orchestrator {
                     Ok(sum) => sum.failed_actions > 0,
                     Err(_) => true,
                 };
+                let svc_failed = self
+                    .maybe_upsert_confirmed_service(event_id, ext_key, issuer, &email.received_at)
+                    .await?;
                 Ok((
                     format!("請求確定登録: {issuer}（¥{}）", format_yen(amt)),
-                    runway_failed,
+                    runway_failed || svc_failed,
                 ))
             }
             Err(err) => {
                 self.store().mark_action_failed(aid, &err)?;
+                let _ = self
+                    .maybe_upsert_confirmed_service(event_id, ext_key, issuer, &email.received_at)
+                    .await?;
                 Ok((format!("請求確定登録失敗: {issuer}"), true))
             }
         }
@@ -803,6 +818,7 @@ impl Orchestrator {
     async fn route_bank_movement(
         &self,
         event_id: i64,
+        email: &ParsedEmail,
         ext_key: &str,
         cls: &EmailClassification,
         evidence_url: Option<&str>,
@@ -827,9 +843,12 @@ impl Orchestrator {
             self.store()
                 .flag_stale_account_with_kind(key, "stale_balance", summary)?;
             let (_, _, rem_failed) = self.maybe_issue_sync_reminder_for_event(event_id).await?;
+            let svc_failed = self
+                .maybe_upsert_confirmed_service(event_id, ext_key, bank_name, &email.received_at)
+                .await?;
             return Ok((
                 format!("銀行変動検知（金額伏せ字・stale_balance 記録）: {key}"),
-                rem_failed,
+                rem_failed || svc_failed,
             ));
         }
 
@@ -871,7 +890,7 @@ impl Orchestrator {
             "tx_upsert",
             &payload,
         )?;
-        match self
+        let (msg, tx_failed) = match self
             .clients()
             .money_ledger_upsert_transaction(&payload)
             .await
@@ -883,21 +902,26 @@ impl Orchestrator {
                     .map(|n| n.to_string());
                 self.store()
                     .mark_action_succeeded(aid, remote.as_deref(), Some(&resp))?;
-                Ok((
+                (
                     format!("銀行取引登録: {bank_name}（¥{}）", format_yen(amt)),
                     false,
-                ))
+                )
             }
             Err(err) => {
                 self.store().mark_action_failed(aid, &err)?;
-                Ok((format!("銀行取引登録失敗: {bank_name}"), true))
+                (format!("銀行取引登録失敗: {bank_name}"), true)
             }
-        }
+        };
+        let svc_failed = self
+            .maybe_upsert_confirmed_service(event_id, ext_key, bank_name, &email.received_at)
+            .await?;
+        Ok((msg, tx_failed || svc_failed))
     }
 
     async fn route_securities_trade(
         &self,
         event_id: i64,
+        email: &ParsedEmail,
         ext_key: &str,
         cls: &EmailClassification,
     ) -> Result<(String, bool), Error> {
@@ -949,13 +973,34 @@ impl Orchestrator {
             Ok(resp) => {
                 self.store()
                     .mark_action_succeeded(aid, Some(symbol), Some(&resp))?;
+                let svc_failed = if let Some(broker) = broker_hint.as_deref() {
+                    self.maybe_upsert_confirmed_service(
+                        event_id,
+                        ext_key,
+                        broker,
+                        &email.received_at,
+                    )
+                    .await?
+                } else {
+                    false
+                };
                 Ok((
                     format!("証券約定反映: {symbol}（{side} {quantity}）"),
-                    false,
+                    svc_failed,
                 ))
             }
             Err(err) => {
                 self.store().mark_action_failed(aid, &err)?;
+                if let Some(broker) = broker_hint.as_deref() {
+                    let _ = self
+                        .maybe_upsert_confirmed_service(
+                            event_id,
+                            ext_key,
+                            broker,
+                            &email.received_at,
+                        )
+                        .await?;
+                }
                 Ok((format!("証券約定反映失敗: {symbol}"), true))
             }
         }
@@ -1009,6 +1054,109 @@ impl Orchestrator {
             }
         }
     }
+
+    async fn route_service_registration(
+        &self,
+        event_id: i64,
+        email: &ParsedEmail,
+        ext_key: &str,
+        cls: &EmailClassification,
+    ) -> Result<(String, bool), Error> {
+        let EmailClassification::ServiceRegistration {
+            service_name,
+            website_url,
+        } = cls
+        else {
+            return Ok((String::new(), false));
+        };
+        if self.config().service_ledger_url.is_none() {
+            return Ok((
+                format!("サービス登録スキップ（service-ledger 未設定）: {service_name}"),
+                false,
+            ));
+        }
+        let failed = self
+            .upsert_service_for_email(
+                event_id,
+                &format!("service:upsert:{ext_key}"),
+                service_name,
+                website_url.as_deref(),
+                &email.received_at,
+            )
+            .await?;
+        if failed {
+            Ok((format!("サービス登録失敗: {service_name}"), true))
+        } else {
+            Ok((format!("サービス登録: {service_name}"), false))
+        }
+    }
+
+    async fn maybe_upsert_confirmed_service(
+        &self,
+        event_id: i64,
+        ext_key: &str,
+        service_name: &str,
+        received_at: &str,
+    ) -> Result<bool, Error> {
+        let trimmed = service_name.trim();
+        if trimmed.is_empty() || matches!(trimmed, "請求元" | "銀行") {
+            return Ok(false);
+        }
+        self.upsert_service_for_email(
+            event_id,
+            &format!("service:upsert:{ext_key}"),
+            trimmed,
+            None,
+            received_at,
+        )
+        .await
+    }
+
+    async fn upsert_service_for_email(
+        &self,
+        event_id: i64,
+        action_key: &str,
+        service_name: &str,
+        website_url: Option<&str>,
+        received_at: &str,
+    ) -> Result<bool, Error> {
+        if self.config().service_ledger_url.is_none() {
+            return Ok(false);
+        }
+        let source = format_gmail_service_source(received_at);
+        let Some(payload) = build_service_upsert_payload(service_name, website_url, &source) else {
+            return Ok(false);
+        };
+        let aid = self.store().upsert_action(
+            event_id,
+            action_key,
+            TargetService::ServiceLedger.as_str(),
+            "service_upsert",
+            &payload,
+        )?;
+        match self.clients().service_ledger_upsert(&payload).await {
+            Ok(res) => {
+                self.store().mark_action_succeeded(
+                    aid,
+                    res.remote_id.as_deref(),
+                    Some(&res.response_json),
+                )?;
+                Ok(false)
+            }
+            Err(err) => {
+                self.store().mark_action_failed(aid, &err)?;
+                Ok(true)
+            }
+        }
+    }
+}
+
+fn format_gmail_service_source(received_at: &str) -> String {
+    if let Some(date) = parse_date_prefix(received_at) {
+        let month = u8::from(date.month());
+        return format!("Gmail ({:04}-{:02})", date.year(), month);
+    }
+    "Gmail".to_owned()
 }
 
 #[cfg(test)]

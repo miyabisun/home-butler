@@ -2,6 +2,7 @@ export interface ServiceHealth {
   money_ledger: string;
   todo_list: string;
   shoebox: string;
+  service_ledger?: string;
 }
 
 export interface ShortfallItem {
@@ -220,6 +221,10 @@ export function docNatureLabel(nature: string): string {
       return "請求通知";
     case "receipt":
       return "領収書";
+    case "account_opening":
+      return "アカウント開設";
+    case "information":
+      return "案内";
     default:
       return nature || "書類";
   }
@@ -264,9 +269,63 @@ export function classificationLabel(kind: string): string {
       return "証券約定";
     case "important_notice":
       return "重要連絡";
+    case "service_registration":
+      return "サービス登録";
     case "ignore":
       return "対象外";
     default:
       return kind;
+  }
+}
+
+export function targetServiceLabel(service: string): string {
+  switch (service) {
+    case "service_ledger":
+      return "service-ledger";
+    case "money_ledger":
+      return "money-ledger";
+    case "todo_list":
+      return "todo-list";
+    case "shoebox":
+      return "shoebox";
+    case "market_data":
+      return "market-data";
+    case "llm":
+      return "LLM";
+    default:
+      return service;
+  }
+}
+
+export function actionTypeLabel(actionType: string): string {
+  switch (actionType) {
+    case "service_upsert":
+      return "サービス登録";
+    case "bill_upsert":
+      return "請求登録";
+    case "todo_upsert":
+      return "ToDo登録";
+    case "todo_complete_by_key":
+      return "ToDo完了";
+    case "tx_upsert":
+      return "明細登録";
+    case "tx_enrich":
+      return "明細補完";
+    case "holding_trade":
+      return "証券約定";
+    case "shoebox_upload":
+      return "書類アップロード";
+    case "import_moneytree":
+      return "Moneytree取込";
+    case "import_moneyforward":
+      return "MoneyForward取込";
+    case "market_price_upsert":
+      return "時価更新";
+    case "runway_sync":
+      return "資金繰り同期";
+    case "llm_classify":
+      return "メール分類";
+    default:
+      return actionType;
   }
 }

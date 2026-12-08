@@ -1,9 +1,11 @@
 <script lang="ts">
   import {
+    actionTypeLabel,
     classificationLabel,
     eventTypeLabel,
     formatDateShort,
     statusLabel,
+    targetServiceLabel,
     type EventWithActions,
   } from "../lib/api";
 
@@ -189,7 +191,11 @@
                   {#each ev.actions as act (act.id)}
                     <li class="action-row">
                       <div class="item-row-head">
-                        <span>{act.target_service} / {act.action_type}</span>
+                        <span
+                          >{targetServiceLabel(act.target_service)} / {actionTypeLabel(
+                            act.action_type,
+                          )}</span
+                        >
                         <span
                           class="badge"
                           class:badge-danger={act.status === "failed"}

@@ -18,6 +18,8 @@ pub const HOME_BUTLER_SOURCE: &str = "home-butler";
 pub const MAX_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
 /// Maximum number of image pages accepted in a single multipart document upload.
 pub const MAX_UPLOAD_PHOTO_PAGES: usize = 20;
+/// Maximum age (in days before `today`) for a past Shoebox document to still create open `ToDo`s.
+pub const SHOEBOX_PAST_DOCUMENT_MAX_AGE_DAYS: i64 = 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -405,6 +407,10 @@ pub struct ShoeboxDocument {
     #[serde(default)]
     pub due_date: Option<String>,
     #[serde(default)]
+    pub document_date: Option<String>,
+    #[serde(default)]
+    pub target_period: Option<String>,
+    #[serde(default)]
     pub amount: Option<i64>,
     #[serde(default)]
     pub issuer: Option<String>,
@@ -514,11 +520,48 @@ pub struct SyncReminderPlan {
 #[must_use]
 pub fn parse_date_prefix(raw: &str) -> Option<Date> {
     let trimmed = raw.trim();
-    if trimmed.len() < 10 {
+    let prefix = trimmed.get(..10)?;
+    let format = time::macros::format_description!("[year]-[month]-[day]");
+    Date::parse(prefix, format).ok()
+}
+
+/// Parses `YYYY-MM-DD` directly or `YYYY-MM` as the last calendar day of that month.
+#[must_use]
+pub fn parse_period_or_date_end(raw: &str) -> Option<Date> {
+    if let Some(date) = parse_date_prefix(raw) {
+        return Some(date);
+    }
+    let trimmed = raw.trim();
+    let prefix = trimmed.as_bytes().get(..7)?;
+    if !prefix[..4].iter().all(u8::is_ascii_digit)
+        || prefix[4] != b'-'
+        || !prefix[5..7].iter().all(u8::is_ascii_digit)
+    {
         return None;
     }
-    let format = time::macros::format_description!("[year]-[month]-[day]");
-    Date::parse(&trimmed[..10], format).ok()
+    let year: i32 = std::str::from_utf8(&prefix[..4]).ok()?.parse().ok()?;
+    let month_num: u8 = std::str::from_utf8(&prefix[5..7]).ok()?.parse().ok()?;
+    let month = time::Month::try_from(month_num).ok()?;
+    let last_day = month.length(year);
+    Date::from_calendar_date(year, month, last_day).ok()
+}
+
+/// Returns true when a Shoebox document's effective date (`due_date`, or if absent,
+/// `document_date`, or if absent, the end of `target_period`) is strictly more than
+/// [`SHOEBOX_PAST_DOCUMENT_MAX_AGE_DAYS`] days before `today`.
+#[must_use]
+pub fn is_stale_past_shoebox_document(doc: &ShoeboxDocument, today: Date) -> bool {
+    let reference_date = doc
+        .due_date
+        .as_deref()
+        .and_then(parse_date_prefix)
+        .or_else(|| doc.document_date.as_deref().and_then(parse_date_prefix))
+        .or_else(|| {
+            doc.target_period
+                .as_deref()
+                .and_then(parse_period_or_date_end)
+        });
+    reference_date.is_some_and(|d| (today - d).whole_days() > SHOEBOX_PAST_DOCUMENT_MAX_AGE_DAYS)
 }
 
 /// Parses an RFC3339 timestamp or falls back to midnight UTC of a `YYYY-MM-DD` date prefix.
@@ -977,6 +1020,9 @@ pub fn plan_shoebox_document_actions_at(
     }
 
     if doc.payment_status.eq_ignore_ascii_case("paid") {
+        return actions;
+    }
+    if is_stale_past_shoebox_document(doc, horizon.today) {
         return actions;
     }
 
@@ -1652,13 +1698,21 @@ mod tests {
             payment_status: "unpaid".to_owned(),
             payment_method: "bank_transfer".to_owned(),
             due_date: Some("2026-05-31".to_owned()),
+            document_date: Some("2026-05-01".to_owned()),
+            target_period: None,
             amount: Some(32_000),
             issuer: Some("市区町村".to_owned()),
             summary: Some("第1期分".to_owned()),
             created_at: "2026-05-01T00:00:00Z".to_owned(),
             updated_at: Some("2026-05-01T00:00:00Z".to_owned()),
         };
-        let actions = plan_shoebox_document_actions(&payment_doc, "http://shoebox.local:5001");
+        let horizon = CalendarHorizon {
+            today: parse_date_prefix("2026-05-10").expect("today"),
+            lead_days: 7,
+            calendar_enabled: false,
+        };
+        let actions =
+            plan_shoebox_document_actions_at(&payment_doc, "http://shoebox.local:5001", horizon);
         assert_eq!(
             actions.len(),
             2,
@@ -1689,7 +1743,8 @@ mod tests {
             issuer: Some("電力会社".to_owned()),
             ..payment_doc
         };
-        let actions = plan_shoebox_document_actions(&auto_debit_doc, "http://shoebox.local:5001");
+        let actions =
+            plan_shoebox_document_actions_at(&auto_debit_doc, "http://shoebox.local:5001", horizon);
         assert_eq!(
             actions.len(),
             1,
@@ -1713,6 +1768,8 @@ mod tests {
             payment_status: "not_applicable".to_owned(),
             payment_method: "unknown".to_owned(),
             due_date: None,
+            document_date: None,
+            target_period: None,
             amount: None,
             issuer: Some("サンプル証券".to_owned()),
             summary: Some("初期パスワード: SecretPass123!".to_owned()),
@@ -1901,6 +1958,8 @@ mod tests {
             payment_status: "unknown".to_owned(),
             payment_method: "unknown".to_owned(),
             due_date: Some("2026-09-30".to_owned()),
+            document_date: Some("2026-06-01".to_owned()),
+            target_period: None,
             amount: None,
             issuer: Some("市区町村".to_owned()),
             summary: Some("電子証明書の更新手続き".to_owned()),
@@ -1968,6 +2027,183 @@ mod tests {
             "procedure without due_date must emit todo_upsert immediately"
         );
         assert_eq!(nodue_actions[0].action_type, "todo_upsert");
+    }
+
+    fn sample_unpaid_shoebox_doc(id: i64) -> ShoeboxDocument {
+        ShoeboxDocument {
+            id,
+            source_filename: "slip.pdf".to_owned(),
+            display_name: Some("払込票.pdf".to_owned()),
+            doc_type: "tax".to_owned(),
+            doc_nature: "payment_request".to_owned(),
+            payment_status: "unpaid".to_owned(),
+            payment_method: "bank_transfer".to_owned(),
+            due_date: None,
+            document_date: None,
+            target_period: None,
+            amount: Some(15_000),
+            issuer: Some("市区町村".to_owned()),
+            summary: Some("過去の納付書".to_owned()),
+            created_at: "2026-06-01T00:00:00Z".to_owned(),
+            updated_at: Some("2026-06-01T00:00:00Z".to_owned()),
+        }
+    }
+
+    #[test]
+    fn plan_shoebox_document_actions_skips_todos_for_documents_older_than_30_days() {
+        let horizon = CalendarHorizon {
+            today: parse_date_prefix("2026-06-01").expect("today"),
+            lead_days: 7,
+            calendar_enabled: false,
+        };
+
+        // Overdue by 31 days (> 30 days): no ToDo or manual bill.
+        let overdue_31 = ShoeboxDocument {
+            due_date: Some("2026-05-01".to_owned()),
+            ..sample_unpaid_shoebox_doc(501)
+        };
+        assert!(
+            plan_shoebox_document_actions_at(&overdue_31, "http://shoebox.local:5001", horizon)
+                .is_empty(),
+            "payment_request with due_date > 30 days ago must not create ToDo"
+        );
+
+        // No due_date, old document_date (> 30 days ago): no ToDo.
+        let old_doc_date = ShoeboxDocument {
+            document_date: Some("2026-03-15".to_owned()),
+            ..sample_unpaid_shoebox_doc(503)
+        };
+        assert!(
+            plan_shoebox_document_actions_at(&old_doc_date, "http://shoebox.local:5001", horizon)
+                .is_empty(),
+            "payment_request without due_date and document_date > 30 days ago must not create ToDo"
+        );
+
+        // No due_date/document_date, old target_period (2026-04 ends 32 days before 2026-06-01): no ToDo.
+        let old_target_period = ShoeboxDocument {
+            target_period: Some("2026-04".to_owned()),
+            ..sample_unpaid_shoebox_doc(504)
+        };
+        assert!(
+            plan_shoebox_document_actions_at(
+                &old_target_period,
+                "http://shoebox.local:5001",
+                horizon
+            )
+            .is_empty(),
+            "payment_request with target_period ending > 30 days ago must not create ToDo"
+        );
+
+        // Old procedure document (> 30 days): no ToDo.
+        let old_procedure = ShoeboxDocument {
+            doc_nature: "procedure".to_owned(),
+            due_date: Some("2026-02-28".to_owned()),
+            ..sample_unpaid_shoebox_doc(507)
+        };
+        assert!(
+            plan_shoebox_document_actions_at(&old_procedure, "http://shoebox.local:5001", horizon)
+                .is_empty(),
+            "past procedure document (> 30 days) must not create ToDo"
+        );
+
+        // Old account_opening still registers in service-ledger without creating a ToDo.
+        let old_account_opening = ShoeboxDocument {
+            doc_type: "account_opening".to_owned(),
+            doc_nature: "procedure".to_owned(),
+            document_date: Some("2025-11-01".to_owned()),
+            issuer: Some("サンプル銀行".to_owned()),
+            ..sample_unpaid_shoebox_doc(508)
+        };
+        let account_actions = plan_shoebox_document_actions_at(
+            &old_account_opening,
+            "http://shoebox.local:5001",
+            horizon,
+        );
+        assert_eq!(
+            account_actions.len(),
+            1,
+            "old account_opening document must emit service_upsert only"
+        );
+        assert_eq!(
+            account_actions[0].target_service,
+            TargetService::ServiceLedger,
+            "old account_opening document must still register in service-ledger"
+        );
+    }
+
+    #[test]
+    fn plan_shoebox_document_actions_preserves_todos_for_recent_and_future_documents() {
+        let horizon = CalendarHorizon {
+            today: parse_date_prefix("2026-06-01").expect("today"),
+            lead_days: 7,
+            calendar_enabled: false,
+        };
+
+        // Overdue by exactly 30 days (boundary): still emits ToDo + manual bill.
+        let overdue_30 = ShoeboxDocument {
+            due_date: Some("2026-05-02".to_owned()),
+            ..sample_unpaid_shoebox_doc(502)
+        };
+        let boundary_actions =
+            plan_shoebox_document_actions_at(&overdue_30, "http://shoebox.local:5001", horizon);
+        assert_eq!(
+            boundary_actions.len(),
+            2,
+            "payment_request with due_date exactly 30 days ago must still create ToDo and bill"
+        );
+        assert_eq!(
+            boundary_actions[0].action_type, "todo_upsert",
+            "boundary document must emit todo_upsert"
+        );
+
+        // Recent target_period (2026-05 ends 1 day before 2026-06-01): still creates ToDo.
+        let recent_target_period = ShoeboxDocument {
+            target_period: Some("2026-05".to_owned()),
+            ..sample_unpaid_shoebox_doc(505)
+        };
+        let recent_period_actions = plan_shoebox_document_actions_at(
+            &recent_target_period,
+            "http://shoebox.local:5001",
+            horizon,
+        );
+        assert_eq!(
+            recent_period_actions.len(),
+            1,
+            "recent target_period without due_date must still emit todo_upsert"
+        );
+        assert_eq!(
+            recent_period_actions[0].action_type, "todo_upsert",
+            "recent target_period must emit todo_upsert"
+        );
+
+        // Future due_date overrides an older document_date (e.g. annual tax installments).
+        let annual_tax_future = ShoeboxDocument {
+            due_date: Some("2026-06-30".to_owned()),
+            document_date: Some("2026-04-01".to_owned()),
+            ..sample_unpaid_shoebox_doc(506)
+        };
+        let future_actions = plan_shoebox_document_actions_at(
+            &annual_tax_future,
+            "http://shoebox.local:5001",
+            horizon,
+        );
+        assert_eq!(
+            future_actions.len(),
+            2,
+            "future due_date must still emit todo_upsert and bill_upsert even with old document_date"
+        );
+        assert_eq!(
+            future_actions[0].request_json["external_key"],
+            json!("shoebox:doc:506"),
+            "external_key dedup must be preserved"
+        );
+
+        // Non-ASCII strings in date fields must never panic.
+        assert_eq!(
+            parse_period_or_date_end("2026年5月1日"),
+            None,
+            "non-ISO Japanese date string must safely return None"
+        );
     }
 
     #[test]

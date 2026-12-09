@@ -166,6 +166,15 @@ async fn handle_mock_llm(
             "occurred_on": "2026-05-10",
             "amount_masked": false
         })
+    } else if user_content.contains("LLM誤判定テスト") {
+        // Deliberately return important_notice for a non-actionable email to verify post-LLM demotion.
+        json!({
+            "kind": "important_notice",
+            "title": "ポイント付与のお知らせ",
+            "due_date": "2026-08-31",
+            "summary": "ポイントを進呈いたしました。",
+            "amount_masked": false
+        })
     } else {
         json!({
             "kind": "ignore",
@@ -308,11 +317,21 @@ async fn start_mock_downstream() -> (String, SharedDownstream) {
             .post(
                 |State(st): State<SharedDownstream>, Json(mut body): Json<Value>| async move {
                     let mut g = st.lock().unwrap();
-                    body["id"] = json!(format!("todo-{}", g.todos.len() + 1));
                     body["done_at"] = Value::Null;
                     if body.get("body").is_none() {
                         body["body"] = json!("");
                     }
+                    if let Some(ext) = body.get("external_key").and_then(Value::as_str)
+                        && let Some(existing) = g
+                            .todos
+                            .iter_mut()
+                            .find(|t| t.get("external_key").and_then(Value::as_str) == Some(ext))
+                    {
+                        body["id"] = existing["id"].clone();
+                        *existing = body.clone();
+                        return Json(body);
+                    }
+                    body["id"] = json!(format!("todo-{}", g.todos.len() + 1));
                     g.todos.push(body.clone());
                     Json(body)
                 },
@@ -1406,4 +1425,251 @@ async fn gmail_service_audit_scans_chunks_without_llm_preserves_other_ledgers_an
     assert_eq!(audit.scanned_messages, 10);
     assert_eq!(audit.registered, 4);
     assert_eq!(audit.skipped_duplicate, 2);
+}
+
+fn build_todo_filtering_test_emails() -> Vec<(u32, Vec<u8>)> {
+    let fixtures: [(&str, &str, &str, &str); 13] = [
+        (
+            "ignore-discount@vpass.ne.jp",
+            "三井住友カード <info@vpass.ne.jp>",
+            "【重要なお知らせ】割引付与のお知らせ",
+            "今月分のご利用に500円割引が適用されました。",
+        ),
+        (
+            "ignore-debit-ok@rakuten-card.co.jp",
+            "楽天カード <info@rakuten-card.co.jp>",
+            "【楽天カード】口座振替完了のお知らせ",
+            "お引き落としが正常に完了いたしました。\n※残高不足が心配な方へ：リボ払いをご案内しています。",
+        ),
+        (
+            "ignore-accepted@sbisec.co.jp",
+            "SBI証券 <info@sbisec.co.jp>",
+            "【SBI証券】お手続き受付のお知らせ",
+            "変更のお手続きを受け付けました。",
+        ),
+        (
+            "ignore-login@sbisec.co.jp",
+            "SBI証券 <info@sbisec.co.jp>",
+            "【SBI証券】ログインのお知らせ",
+            "2026/05/10 10:00 にログインがありました。\n身に覚えのない場合は利用停止手続きを行ってください。",
+        ),
+        (
+            "ignore-moneytree@smbc.co.jp",
+            "三井住友銀行 <info@smbc.co.jp>",
+            "【重要なお知らせ】外部連携サービス（Moneytree）からのアクセスがありました",
+            "Moneytreeによる口座情報へのアクセスがありました。",
+        ),
+        (
+            "ignore-terms@tepco.co.jp",
+            "東京電力 <info@tepco.co.jp>",
+            "【重要なお知らせ】利用規約および料金改定のご案内",
+            "2026/07/01より利用規約・料金を改定いたします。お手続きは不要です。",
+        ),
+        (
+            "ignore-ship@amazon.co.jp",
+            "Amazon.co.jp <ship@amazon.co.jp>",
+            "Amazon.co.jp ご注文商品の出荷確定のお知らせ",
+            "ご注文の商品を出荷いたしました。お届け予定: 2026/05/12",
+        ),
+        (
+            "ignore-campaign@rakuten-sec.co.jp",
+            "楽天証券 <info@rakuten-sec.co.jp>",
+            "【楽天証券】【重要なお知らせ】NISA投信積立キャンペーン！",
+            "期間限定キャンペーン実施中！ポイント有効期限は2026/08/31まで。",
+        ),
+        (
+            "ignore-llm-demote@unverified-shop.example.jp",
+            "Shop <info@unverified-shop.example.jp>",
+            "お知らせ（LLM誤判定テスト）",
+            "今月もご利用ありがとうございます。",
+        ),
+        (
+            "action-debit-fail@vpass.ne.jp",
+            "三井住友カード <info@vpass.ne.jp>",
+            "【三井住友カード】口座引落不能のご連絡",
+            "ご指定口座からの引き落としができませんでした。2026/05/20 までにご入金ください。",
+        ),
+        (
+            "action-shortfall@jibunbank.co.jp",
+            "auじぶん銀行 <info@jibunbank.co.jp>",
+            "【auじぶん銀行】残高不足エラーのお知らせ",
+            "残高不足のためお引き落としができませんでした。2026/05/18 までにご入金ください。",
+        ),
+        (
+            "action-kyc@sbisec.co.jp",
+            "SBI証券 <info@sbisec.co.jp>",
+            "【SBI証券】本人確認手続きのお願い",
+            "2026/05/31 までに本人確認書類のご提出をお願いいたします。",
+        ),
+        (
+            "action-suspend@jcb.co.jp",
+            "JCBカード <info@jcb.co.jp>",
+            "【JCBカード】カード利用停止のお知らせ",
+            "不正利用検知によりカードのご利用を一時停止いたしました。2026/05/15 までに確認手続きを行ってください。",
+        ),
+    ];
+    fixtures
+        .into_iter()
+        .enumerate()
+        .map(|(i, (id, from, subj, body))| {
+            (
+                u32::try_from(i + 1).expect("uid fits u32"),
+                plain_mail(id, from, subj, body),
+            )
+        })
+        .collect()
+}
+
+fn assert_todo_filtering_classifications(ds: &SharedDownstream, store: &Store, event_ids: &[i64]) {
+    {
+        let st = ds.lock().unwrap();
+        let gmail_todo_keys: Vec<&str> = st
+            .todos
+            .iter()
+            .filter_map(|t| t.get("external_key").and_then(Value::as_str))
+            .filter(|k| k.starts_with("gmail:msg:"))
+            .collect();
+        assert_eq!(
+            gmail_todo_keys,
+            vec![
+                "gmail:msg:action-debit-fail@vpass.ne.jp",
+                "gmail:msg:action-shortfall@jibunbank.co.jp",
+                "gmail:msg:action-kyc@sbisec.co.jp",
+                "gmail:msg:action-suspend@jcb.co.jp",
+            ],
+            "only the 4 actionable alerts must generate Gmail ToDos"
+        );
+        assert_eq!(
+            st.llm_requests.len(),
+            1,
+            "only the opaque unverified email should invoke LLM; known non-actionable emails stay deterministic"
+        );
+        let system_prompt = st.llm_requests[0]
+            .pointer("/messages/0/content")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(
+            system_prompt.contains("important_notice") && system_prompt.contains("Moneytree"),
+            "LLM system prompt must specify important_notice and non-actionable ignore criteria"
+        );
+    }
+
+    let saved: Vec<_> = event_ids
+        .iter()
+        .filter_map(|&eid| {
+            store
+                .get_gmail_message_by_event_id(eid)
+                .expect("load saved gmail message")
+        })
+        .collect();
+    for msg_id in [
+        "ignore-discount@vpass.ne.jp",
+        "ignore-debit-ok@rakuten-card.co.jp",
+        "ignore-accepted@sbisec.co.jp",
+        "ignore-login@sbisec.co.jp",
+        "ignore-moneytree@smbc.co.jp",
+        "ignore-terms@tepco.co.jp",
+        "ignore-ship@amazon.co.jp",
+        "ignore-campaign@rakuten-sec.co.jp",
+        "ignore-llm-demote@unverified-shop.example.jp",
+    ] {
+        let rec = saved
+            .iter()
+            .find(|m| m.message_id == msg_id)
+            .expect("saved gmail message");
+        assert_eq!(
+            rec.classification_kind, "ignore",
+            "{msg_id} must be stored as ignore"
+        );
+    }
+    for msg_id in [
+        "action-debit-fail@vpass.ne.jp",
+        "action-shortfall@jibunbank.co.jp",
+        "action-kyc@sbisec.co.jp",
+        "action-suspend@jcb.co.jp",
+    ] {
+        let rec = saved
+            .iter()
+            .find(|m| m.message_id == msg_id)
+            .expect("saved actionable gmail message");
+        assert_eq!(
+            rec.classification_kind, "important_notice",
+            "{msg_id} must be stored as important_notice"
+        );
+    }
+}
+
+#[tokio::test]
+async fn gmail_todo_filtering_suppresses_non_actionable_notices_and_preserves_actionable_alerts() {
+    let (base_url, ds) = start_mock_downstream().await;
+    let imap_messages = Arc::new(Mutex::new(build_todo_filtering_test_emails()));
+    let imap_addr = start_mock_imap_server(Arc::clone(&imap_messages), 9101).await;
+
+    let store = Arc::new(Store::open_in_memory().expect("in-memory db"));
+    let cfg = Config {
+        money_ledger_url: Some(base_url.clone()),
+        todo_list_url: Some(base_url.clone()),
+        shoebox_url: Some(base_url.clone()),
+        gmail_imap_host: imap_addr.clone(),
+        gmail_user: Some("test@gmail.com".to_owned()),
+        gmail_app_password: Some("test-app-pw".to_owned()),
+        llm_api_base: Some(format!("{base_url}/v1")),
+        ..Config::default()
+    };
+    let fixed_now = parse_timestamp_or_date("2026-05-10T02:00:00Z").unwrap();
+    let orch = Orchestrator::with_clock(
+        Arc::clone(&store),
+        cfg,
+        Arc::new(NoopQuotes),
+        Arc::new(move || fixed_now),
+    )
+    .expect("orchestrator")
+    .with_gmail_fetcher(Arc::new(ImapGmailFetcher::new_plain(
+        imap_addr,
+        "test@gmail.com".to_owned(),
+        "test-app-pw".to_owned(),
+    )));
+
+    let sync = orch.sync_gmail().await.expect("gmail sync must succeed");
+    assert_eq!(sync.processed, 13, "all 13 emails must be processed");
+    assert_eq!(sync.failed, 0, "no routing failures expected");
+    assert_todo_filtering_classifications(&ds, &store, &sync.event_ids);
+
+    // Duplicate Message-ID on a new UID must be deduplicated without creating extra ToDos.
+    imap_messages.lock().unwrap().push((
+        14,
+        plain_mail(
+            "action-debit-fail@vpass.ne.jp",
+            "三井住友カード <info@vpass.ne.jp>",
+            "【三井住友カード】口座引落不能のご連絡",
+            "ご指定口座からの引き落としができませんでした。2026/05/20 までにご入金ください。",
+        ),
+    ));
+    let dup_sync = orch.sync_gmail().await.expect("duplicate sync");
+    assert_eq!(
+        dup_sync.deduplicated, 1,
+        "duplicate Message-ID must be skipped"
+    );
+    assert_eq!(
+        dup_sync.processed, 0,
+        "duplicate Message-ID must not reprocess"
+    );
+
+    // Re-running an actionable alert event must preserve external_key deduplication (no duplicate ToDos).
+    let rerun = orch
+        .rerun_event(sync.event_ids[9])
+        .await
+        .expect("rerun actionable event");
+    assert_eq!(rerun.event.status, "succeeded", "rerun must succeed");
+    let st_after = ds.lock().unwrap();
+    let gmail_todo_count = st_after
+        .todos
+        .iter()
+        .filter_map(|t| t.get("external_key").and_then(Value::as_str))
+        .filter(|k| k.starts_with("gmail:msg:"))
+        .count();
+    assert_eq!(
+        gmail_todo_count, 4,
+        "external_key deduplication must prevent duplicate ToDos on rerun"
+    );
 }

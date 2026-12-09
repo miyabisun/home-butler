@@ -312,6 +312,8 @@ fn shoebox_mock_router(state: Arc<MockState>) -> Router {
                         payment_status: "unpaid".to_owned(),
                         payment_method: "bank_transfer".to_owned(),
                         due_date: Some("2026-05-25".to_owned()),
+                        document_date: Some("2026-05-10".to_owned()),
+                        target_period: None,
                         amount: Some(4500),
                         issuer: Some("水道局".to_owned()),
                         summary: Some("5月分水道料金".to_owned()),
@@ -708,6 +710,8 @@ async fn shoebox_polling_persists_cursor_and_avoids_duplicates() {
             payment_status: "unpaid".to_owned(),
             payment_method: "auto_debit".to_owned(),
             due_date: Some("2026-05-28".to_owned()),
+            document_date: Some("2026-05-10".to_owned()),
+            target_period: None,
             amount: Some(9800),
             issuer: Some("電力会社".to_owned()),
             summary: None,
@@ -739,6 +743,111 @@ async fn shoebox_polling_persists_cursor_and_avoids_duplicates() {
             .as_deref(),
         Some("2026-05-10T08:00:00Z"),
         "second poll must pass persisted updated_since cursor"
+    );
+}
+
+fn make_shoebox_poll_doc(
+    id: i64,
+    doc_type: &str,
+    doc_nature: &str,
+    due_date: Option<&str>,
+    document_date: Option<&str>,
+    target_period: Option<&str>,
+    issuer: &str,
+) -> ShoeboxDocument {
+    ShoeboxDocument {
+        id,
+        source_filename: format!("doc_{id}.pdf"),
+        display_name: Some(format!("{issuer}_doc_{id}.pdf")),
+        doc_type: doc_type.to_owned(),
+        doc_nature: doc_nature.to_owned(),
+        payment_status: "unpaid".to_owned(),
+        payment_method: "bank_transfer".to_owned(),
+        due_date: due_date.map(str::to_owned),
+        document_date: document_date.map(str::to_owned),
+        target_period: target_period.map(str::to_owned),
+        amount: Some(12_000),
+        issuer: Some(issuer.to_owned()),
+        summary: Some(format!("doc {id}")),
+        created_at: format!("2026-05-10T08:0{}:00Z", id % 10),
+        updated_at: Some(format!("2026-05-10T08:0{}:00Z", id % 10)),
+    }
+}
+
+#[tokio::test]
+async fn shoebox_polling_skips_todos_for_past_documents_and_preserves_recent_and_service_ledger() {
+    let mock = Arc::new(MockState::default());
+    mock.shoebox_docs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .extend([
+            make_shoebox_poll_doc(
+                301,
+                "tax",
+                "payment_request",
+                Some("2026-03-31"),
+                Some("2026-03-01"),
+                None,
+                "市区町村",
+            ),
+            make_shoebox_poll_doc(
+                302,
+                "utility",
+                "payment_request",
+                None,
+                Some("2026-02-15"),
+                Some("2026-01"),
+                "水道局",
+            ),
+            make_shoebox_poll_doc(
+                303,
+                "account_opening",
+                "procedure",
+                None,
+                Some("2025-10-01"),
+                None,
+                "サンプル証券",
+            ),
+            make_shoebox_poll_doc(
+                304,
+                "tax",
+                "payment_request",
+                Some("2026-05-31"),
+                Some("2026-04-01"),
+                None,
+                "市区町村",
+            ),
+        ]);
+
+    let orch = setup_service_ledger_orchestrator(&mock).await;
+    let rep = orch.sync_shoebox().await.expect("shoebox sync");
+    assert_eq!(rep.processed_documents, 4, "all 4 documents processed");
+    assert_eq!(rep.actions_failed, 0, "no action failures expected");
+
+    let todo_keys: Vec<String> = mock
+        .todos
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter_map(|t| t.external_key.clone())
+        .collect();
+    assert_eq!(
+        todo_keys,
+        vec!["shoebox:doc:304".to_owned()],
+        "only the upcoming payment_request must create a ToDo"
+    );
+
+    let service_names: Vec<String> = mock
+        .services
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter_map(|(_, v)| v.get("name").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    assert_eq!(
+        service_names,
+        vec!["サンプル証券".to_owned()],
+        "old account_opening must still be registered in service-ledger"
     );
 }
 
@@ -1247,6 +1356,8 @@ fn make_account_opening_doc(
         payment_status: "not_applicable".to_owned(),
         payment_method: "unknown".to_owned(),
         due_date: None,
+        document_date: None,
+        target_period: None,
         amount: None,
         issuer: issuer.map(str::to_owned),
         summary: summary.map(str::to_owned),

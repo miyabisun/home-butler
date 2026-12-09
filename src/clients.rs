@@ -12,9 +12,10 @@ use crate::{
     config::Config,
     domain::{
         MoneyLedgerAccount, MoneyLedgerBill, MoneyLedgerHolding, MoneyLedgerImportReport,
-        MoneyLedgerTransaction, RunwayReport, ShoeboxDocument, TodoItem,
+        MoneyLedgerTransaction, RunwayReport, ServiceCategory, ShoeboxDocument, TodoItem,
     },
     google_calendar::{CalendarEvent, CalendarUpsertRequest, GoogleCalendarClient},
+    service_catalog::{ServiceLedgerRecord, ServiceLedgerVaultItem},
 };
 
 const CHROME_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
@@ -567,6 +568,104 @@ impl DownstreamClients {
             duplicate: false,
             response_json: parsed,
         })
+    }
+
+    /// Lists all services from `service-ledger` (`GET /api/services`).
+    ///
+    /// # Errors
+    /// Returns an error on connection failure or non-2xx response.
+    pub async fn service_ledger_list_services(&self) -> Result<Vec<ServiceLedgerRecord>, String> {
+        #[derive(Deserialize)]
+        struct SearchPayload {
+            #[serde(default)]
+            services: Vec<ServiceLedgerRecord>,
+        }
+        let base = Self::require_url(
+            self.config.service_ledger_url.as_deref(),
+            "SERVICE_LEDGER_URL",
+        )?;
+        let resp = self
+            .http
+            .get(format!("{base}/api/services"))
+            .send()
+            .await
+            .map_err(|e| format!("service-ledger list services failed: {e}"))?;
+        let parsed: SearchPayload = parse_json_response(resp, "service-ledger").await?;
+        Ok(parsed.services)
+    }
+
+    /// Updates a single service's category in `service-ledger` (`PATCH /api/services/{id}`).
+    ///
+    /// # Errors
+    /// Returns an error on connection failure or non-2xx response.
+    pub async fn service_ledger_patch_category(
+        &self,
+        id: i64,
+        category: ServiceCategory,
+    ) -> Result<ServiceLedgerRecord, String> {
+        let base = Self::require_url(
+            self.config.service_ledger_url.as_deref(),
+            "SERVICE_LEDGER_URL",
+        )?;
+        let resp = self
+            .http
+            .patch(format!("{base}/api/services/{id}"))
+            .json(&json!({ "category": category.as_str() }))
+            .send()
+            .await
+            .map_err(|e| format!("service-ledger patch category failed: {e}"))?;
+        parse_json_response(resp, "service-ledger").await
+    }
+
+    /// Lists cached non-secret Vaultwarden items from `service-ledger` (`GET /api/vaultwarden/items`).
+    ///
+    /// # Errors
+    /// Returns an error on connection failure or non-2xx response.
+    pub async fn service_ledger_list_vault_items(
+        &self,
+    ) -> Result<Vec<ServiceLedgerVaultItem>, String> {
+        #[derive(Deserialize)]
+        struct VaultItemsPayload {
+            #[serde(default)]
+            items: Vec<ServiceLedgerVaultItem>,
+        }
+        let base = Self::require_url(
+            self.config.service_ledger_url.as_deref(),
+            "SERVICE_LEDGER_URL",
+        )?;
+        let resp = self
+            .http
+            .get(format!("{base}/api/vaultwarden/items"))
+            .send()
+            .await
+            .map_err(|e| format!("service-ledger list vault items failed: {e}"))?;
+        let parsed: VaultItemsPayload = parse_json_response(resp, "service-ledger").await?;
+        Ok(parsed.items)
+    }
+
+    /// Confirms a Vaultwarden link on a service in `service-ledger`
+    /// (`PUT /api/services/{service_id}/vault-links/{cipher_id}`).
+    ///
+    /// # Errors
+    /// Returns an error on connection failure or non-2xx response.
+    pub async fn service_ledger_confirm_vault_link(
+        &self,
+        service_id: i64,
+        cipher_id: &str,
+    ) -> Result<ServiceLedgerRecord, String> {
+        let base = Self::require_url(
+            self.config.service_ledger_url.as_deref(),
+            "SERVICE_LEDGER_URL",
+        )?;
+        let resp = self
+            .http
+            .put(format!(
+                "{base}/api/services/{service_id}/vault-links/{cipher_id}"
+            ))
+            .send()
+            .await
+            .map_err(|e| format!("service-ledger confirm vault link failed: {e}"))?;
+        parse_json_response(resp, "service-ledger").await
     }
 }
 

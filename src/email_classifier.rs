@@ -1079,7 +1079,7 @@ pub(crate) fn infer_known_domain_service_name(domain: &str, from_raw: &str) -> O
     if domain_matches(domain, EC_DOMAINS) {
         return sanitize_service_name(&infer_ec_store_name(domain));
     }
-    None
+    crate::service_catalog::canonical_name_for_domain(domain).and_then(sanitize_service_name)
 }
 
 fn infer_service_name(email: &ParsedEmail) -> Option<String> {

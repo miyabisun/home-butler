@@ -10,6 +10,8 @@ use time::{
     Date, OffsetDateTime, PrimitiveDateTime, UtcOffset, format_description::well_known::Rfc3339,
 };
 
+pub use crate::service_catalog::{ServiceCategory, infer_service_category};
+
 pub const MONEYTREE_SYNC_EXTERNAL_KEY: &str = "home-butler:moneytree-sync";
 pub const HOME_BUTLER_SOURCE: &str = "home-butler";
 /// Maximum total uploaded bytes accepted by `POST /api/ingest/file` (50 MiB).
@@ -842,6 +844,7 @@ pub fn build_service_upsert_payload(
     name: &str,
     website_url: Option<&str>,
     source: &str,
+    category: ServiceCategory,
 ) -> Option<Value> {
     let clean_name = sanitize_service_name(name)?;
     let clean_source: String = source
@@ -860,6 +863,7 @@ pub fn build_service_upsert_payload(
     let mut payload = json!({
         "name": clean_name,
         "source": clean_source,
+        "category": category.as_str(),
     });
     if let Some(origin) = website_url.and_then(normalize_service_origin) {
         payload["website_url"] = json!(origin);
@@ -957,18 +961,27 @@ pub fn plan_shoebox_document_actions_at(
 
     if doc.doc_type.eq_ignore_ascii_case("account_opening")
         && let Some(service_name) = derive_shoebox_service_name(doc)
-        && let Some(payload) = build_service_upsert_payload(
+    {
+        let local_ctx = format!(
+            "doc_type:{} {} {}",
+            doc.doc_type,
+            doc.display_name.as_deref().unwrap_or_default(),
+            doc.summary.as_deref().unwrap_or_default()
+        );
+        let category = infer_service_category(&service_name, None, None, Some(&local_ctx));
+        if let Some(payload) = build_service_upsert_payload(
             &service_name,
             None,
             &format!("shoebox (書類 #{})", doc.id),
-        )
-    {
-        actions.push(PlannedAction {
-            action_key: format!("service:upsert:{ext_key}"),
-            target_service: TargetService::ServiceLedger,
-            action_type: "service_upsert".to_owned(),
-            request_json: payload,
-        });
+            category,
+        ) {
+            actions.push(PlannedAction {
+                action_key: format!("service:upsert:{ext_key}"),
+                target_service: TargetService::ServiceLedger,
+                action_type: "service_upsert".to_owned(),
+                request_json: payload,
+            });
+        }
     }
 
     if doc.payment_status.eq_ignore_ascii_case("paid") {
@@ -1724,6 +1737,7 @@ mod tests {
             json!({
                 "name": "サンプル証券",
                 "source": "shoebox (書類 #77)",
+                "category": "securities",
             })
         );
         assert!(
@@ -1749,6 +1763,7 @@ mod tests {
             actions2[0].request_json["source"],
             json!("shoebox (書類 #78)")
         );
+        assert_eq!(actions2[0].request_json["category"], json!("bank"));
     }
 
     #[test]

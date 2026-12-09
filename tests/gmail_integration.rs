@@ -922,6 +922,64 @@ fn build_service_registration_test_emails() -> Vec<(u32, Vec<u8>)> {
     ]
 }
 
+fn assert_registered_gmail_services(ds: &SharedDownstream) {
+    let g = ds.lock().unwrap();
+    let names: Vec<&str> = g
+        .services
+        .iter()
+        .filter_map(|(_, v)| v.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "Example Cloud",
+            "LLM Cloud Storage",
+            "東京電力",
+            "auじぶん銀行",
+            "SBI証券"
+        ],
+        "expected all 5 services registered via Gmail routing"
+    );
+    let categories: Vec<&str> = g
+        .services
+        .iter()
+        .filter_map(|(_, v)| v.get("category").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        categories,
+        vec!["dev", "dev", "utility", "bank", "securities"],
+        "realtime Gmail routing must send inferred categories for every registered service"
+    );
+    assert_eq!(
+        g.services[0].1["website_url"],
+        json!("https://app.example-cloud.jp"),
+        "website_url must be normalized origin"
+    );
+    assert_eq!(
+        g.services[0].1["source"],
+        json!("Gmail (2026-05)"),
+        "source must record Gmail month"
+    );
+    assert_eq!(
+        g.services[1].1["website_url"],
+        json!("https://console.llm-cloud.jp"),
+        "LLM registration website_url must be normalized origin"
+    );
+    let all_json = serde_json::to_string(&g.services).unwrap();
+    assert!(
+        !all_json.contains("SECRET_TOKEN_XYZ"),
+        "URL token must never leak to service-ledger"
+    );
+    assert!(
+        !all_json.contains("MySecretPass!99"),
+        "initial password must never leak to service-ledger"
+    );
+    assert!(
+        !all_json.contains("LLM_SECRET"),
+        "LLM URL secret must never leak to service-ledger"
+    );
+}
+
 #[tokio::test]
 async fn gmail_service_registration_and_confirmed_service_enrichment_with_409_and_retry() {
     let (base_url, ds, fail_503) = start_service_ledger_mock_downstream().await;
@@ -958,37 +1016,7 @@ async fn gmail_service_registration_and_confirmed_service_enrichment_with_409_an
     assert_eq!(sync.processed, 6);
     assert_eq!(sync.failed, 0, "409 duplicate must be idempotent success");
 
-    {
-        let g = ds.lock().unwrap();
-        let names: Vec<&str> = g
-            .services
-            .iter()
-            .filter_map(|(_, v)| v.get("name").and_then(Value::as_str))
-            .collect();
-        assert_eq!(
-            names,
-            vec![
-                "Example Cloud",
-                "LLM Cloud Storage",
-                "東京電力",
-                "auじぶん銀行",
-                "SBI証券"
-            ]
-        );
-        assert_eq!(
-            g.services[0].1["website_url"],
-            json!("https://app.example-cloud.jp")
-        );
-        assert_eq!(g.services[0].1["source"], json!("Gmail (2026-05)"));
-        assert_eq!(
-            g.services[1].1["website_url"],
-            json!("https://console.llm-cloud.jp")
-        );
-        let all_json = serde_json::to_string(&g.services).unwrap();
-        assert!(!all_json.contains("SECRET_TOKEN_XYZ"));
-        assert!(!all_json.contains("MySecretPass!99"));
-        assert!(!all_json.contains("LLM_SECRET"));
-    }
+    assert_registered_gmail_services(&ds);
 
     // 7. Temporary 503 outage on service-ledger -> fails, then retry_event recovers
     fail_503.store(true, Ordering::SeqCst);
@@ -1262,6 +1290,17 @@ fn assert_audit_non_pollution(ds: &SharedDownstream) {
         g.services[0].1["address_status"],
         json!("verified"),
         "existing service-ledger address_status must remain intact on 409 duplicate"
+    );
+    let newly_added_categories: Vec<&str> = g
+        .services
+        .iter()
+        .skip(1)
+        .filter_map(|(_, v)| v.get("category").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        newly_added_categories,
+        vec!["dev", "bank", "shopping", "credit_card"],
+        "gmail header backfill must send inferred category to service-ledger"
     );
 }
 

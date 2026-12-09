@@ -15,7 +15,11 @@ use rmcp::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{domain::NotificationInput, error::Error, orchestrator::Orchestrator};
+use crate::{
+    domain::NotificationInput,
+    error::Error,
+    orchestrator::{Orchestrator, OrganizeServicesRequest},
+};
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -135,6 +139,31 @@ impl HomeButlerMcp {
     )]
     async fn gmail_services_sync(&self, Parameters(_): Parameters<EmptyArgs>) -> CallToolResult {
         answer(self.orch.sync_gmail_services().await.map(to_value))
+    }
+
+    #[tool(
+        description = "Bulk-reclassify existing unclassified ('other') services in service-ledger and backfill unlinked major household/financial services from Vaultwarden sync cache. Supports dry_run=true for preview."
+    )]
+    async fn services_organize(
+        &self,
+        Parameters(args): Parameters<OrganizeServicesRequest>,
+    ) -> CallToolResult {
+        answer(self.orch.organize_services(&args).await.map(to_value))
+    }
+
+    #[tool(
+        description = "Compare bank, securities, and credit_card services in service-ledger against money-ledger accounts and return unregistered financial account candidates (read-only)."
+    )]
+    async fn financial_account_candidates(
+        &self,
+        Parameters(_): Parameters<EmptyArgs>,
+    ) -> CallToolResult {
+        answer(
+            self.orch
+                .list_financial_account_candidates()
+                .await
+                .map(to_value),
+        )
     }
 
     #[tool(description = "Fetch public market prices for holdings and update money-ledger.")]

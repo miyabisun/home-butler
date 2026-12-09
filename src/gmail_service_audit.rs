@@ -2,7 +2,9 @@
 //! message headers (`From`, `Subject`, `Date`, `Message-ID`, `List-Unsubscribe`, `List-Id`).
 
 use crate::{
-    domain::{normalize_service_origin, sanitize_service_name},
+    domain::{
+        ServiceCategory, infer_service_category, normalize_service_origin, sanitize_service_name,
+    },
     email_classifier::{
         domain_matches, infer_known_domain_service_name, is_verified_sender_domain,
     },
@@ -16,6 +18,7 @@ pub struct ServiceAuditCandidate {
     pub service_name: String,
     pub website_url: String,
     pub root_domain: String,
+    pub category: ServiceCategory,
     pub received_at: String,
 }
 
@@ -231,11 +234,18 @@ pub fn extract_service_candidate_from_headers(
     }
 
     let service_name = derive_service_name_from_headers(headers, &root_domain)?;
+    let category = infer_service_category(
+        &service_name,
+        Some(&website_url),
+        Some(&headers.from_domain),
+        Some(subject),
+    );
     Some(ServiceAuditCandidate {
         dedup_key: root_domain.clone(),
         service_name,
         website_url,
         root_domain,
+        category,
         received_at: headers.received_at.clone(),
     })
 }
@@ -591,6 +601,7 @@ mod tests {
         assert_eq!(c1.service_name, "Example Cloud");
         assert_eq!(c1.website_url, "https://example-cloud.jp");
         assert_eq!(c1.root_domain, "example-cloud.jp");
+        assert_eq!(c1.category, ServiceCategory::Dev);
 
         let bank = mk_headers(
             "auじぶん銀行 <info@jibunbank.co.jp>",
@@ -601,6 +612,7 @@ mod tests {
         let c2 = extract_service_candidate_from_headers(&bank).expect("bank candidate");
         assert_eq!(c2.service_name, "auじぶん銀行");
         assert_eq!(c2.website_url, "https://jibunbank.co.jp");
+        assert_eq!(c2.category, ServiceCategory::Bank);
 
         let ec = mk_headers(
             "Amazon.co.jp <auto-confirm@amazon.co.jp>",
@@ -611,6 +623,7 @@ mod tests {
         let c3 = extract_service_candidate_from_headers(&ec).expect("ec candidate");
         assert_eq!(c3.service_name, "Amazon");
         assert_eq!(c3.website_url, "https://amazon.co.jp");
+        assert_eq!(c3.category, ServiceCategory::Shopping);
 
         let en = mk_headers(
             "No-Reply <noreply@billing.acme.io>",
@@ -621,6 +634,16 @@ mod tests {
         let c4 = extract_service_candidate_from_headers(&en).expect("en invoice candidate");
         assert_eq!(c4.service_name, "Acme Cloud");
         assert_eq!(c4.website_url, "https://acme.io");
+        assert_eq!(c4.category, ServiceCategory::Dev);
+
+        let unknown = mk_headers(
+            "Local Bakery <orders@local-bakery.example>",
+            "orders@local-bakery.example",
+            "local-bakery.example",
+            "Your receipt",
+        );
+        let c5 = extract_service_candidate_from_headers(&unknown).expect("unknown candidate");
+        assert_eq!(c5.category, ServiceCategory::Other);
     }
 
     #[test]

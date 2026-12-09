@@ -7,7 +7,8 @@ use std::{
     sync::Arc,
 };
 
-use serde::Serialize;
+use rmcp::schemars;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use time::{Date, Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::broadcast;
@@ -19,15 +20,21 @@ use crate::{
     domain::{
         CalendarHorizon, DetectedFileKind, HOME_BUTLER_SOURCE, MONEYTREE_SYNC_EXTERNAL_KEY,
         MoneyLedgerImportReport, NotificationInput, PlannedAction, RunwayEvent, RunwayReport,
-        ShoeboxDocument, TargetService, TodoItem, UploadedFilePart, classify_upload_batch,
-        detect_image_format, evaluate_moneytree_sync_reminder, format_yen,
-        is_amount_unknown_bank_notification, is_todo_remind_due, ordered_parts_sha256_hex,
-        parse_date_prefix, plan_shoebox_document_actions_at, plan_shortfall_sync, sha256_hex,
+        ServiceCategory, ShoeboxDocument, TargetService, TodoItem, UploadedFilePart,
+        build_service_upsert_payload, classify_upload_batch, detect_image_format,
+        evaluate_moneytree_sync_reminder, format_yen, is_amount_unknown_bank_notification,
+        is_todo_remind_due, ordered_parts_sha256_hex, parse_date_prefix,
+        plan_shoebox_document_actions_at, plan_shortfall_sync, sha256_hex,
     },
     email_classifier::{LlmClassifier, OpenAiLlmClassifier},
     error::Error,
     gmail::{GmailFetcher, ImapGmailFetcher},
     google_calendar::{CalendarEvent, CalendarUpsertRequest},
+    service_catalog::{
+        FinancialAccountCandidate, MatchedFinancialAccount, ServiceReclassifyPlan,
+        VaultBackfillPlan, plan_service_reclassifications, plan_vault_major_service_backfills,
+        reconcile_financial_account_candidates,
+    },
 };
 
 pub type Clock = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
@@ -1933,6 +1940,7 @@ impl Orchestrator {
                     )
                     .map_err(|e| e.to_string())
             }
+            "service_reclassify" => self.execute_service_reclassify_action(action).await,
             "calendar_upsert" => {
                 let req: CalendarUpsertRequest =
                     serde_json::from_value(action.request_json.clone())
@@ -2013,6 +2021,388 @@ impl Orchestrator {
         }
         Ok(closed)
     }
+
+    async fn execute_service_reclassify_action(&self, action: &EventAction) -> Result<(), String> {
+        let service_id = action
+            .request_json
+            .get("service_id")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| "missing service_id in service_reclassify action".to_owned())?;
+        let cat_str = action
+            .request_json
+            .get("category")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing category in service_reclassify action".to_owned())?;
+        let category = ServiceCategory::parse(cat_str)
+            .ok_or_else(|| format!("invalid category in service_reclassify: {cat_str}"))?;
+        let updated = self
+            .clients
+            .service_ledger_patch_category(service_id, category)
+            .await?;
+        let val = serde_json::to_value(&updated).unwrap_or(Value::Null);
+        self.store
+            .mark_action_succeeded(action.id, Some(&service_id.to_string()), Some(&val))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Bulk-reclassifies existing `other` records in `service-ledger` and optionally backfills
+    /// unlinked major services from `service-ledger`'s Vaultwarden sync cache.
+    /// Idempotent and degrades gracefully when `service-ledger` is not configured.
+    ///
+    /// # Errors
+    /// Returns `Error::Downstream` if fetching current services or vault items fails.
+    pub async fn organize_services(
+        &self,
+        req: &OrganizeServicesRequest,
+    ) -> Result<OrganizeServicesResponse, Error> {
+        if self.config().service_ledger_url.is_none() {
+            return Ok(OrganizeServicesResponse::disabled(req.dry_run));
+        }
+
+        let services = self
+            .clients
+            .service_ledger_list_services()
+            .await
+            .map_err(Error::Downstream)?;
+        let planned_reclassifications = if req.reclassify {
+            plan_service_reclassifications(&services)
+        } else {
+            Vec::new()
+        };
+        let planned_backfills = if req.backfill_vault {
+            let vault_items = self
+                .clients
+                .service_ledger_list_vault_items()
+                .await
+                .map_err(Error::Downstream)?;
+            plan_vault_major_service_backfills(&services, &vault_items)
+        } else {
+            Vec::new()
+        };
+
+        if req.dry_run {
+            return Ok(OrganizeServicesResponse {
+                service_ledger_enabled: true,
+                dry_run: true,
+                event_id: None,
+                total_services: services.len(),
+                reclassified: 0,
+                vault_registered: 0,
+                vault_skipped_duplicate: 0,
+                failed: 0,
+                planned_reclassifications,
+                planned_backfills,
+            });
+        }
+
+        let event_id = self.store.create_event(
+            "service_ledger_organize",
+            "service_ledger",
+            None,
+            "サービス台帳の一括分類・補完を実行中…",
+            &json!({
+                "total_services": services.len(),
+                "planned_reclassifications": planned_reclassifications.len(),
+                "planned_backfills": planned_backfills.len(),
+            }),
+            "pending",
+        )?;
+
+        let (reclassified, reclassify_failed) = self
+            .apply_service_reclassifications(event_id, &planned_reclassifications)
+            .await?;
+        let (vault_registered, vault_skipped_duplicate, backfill_failed) = self
+            .apply_vault_backfills(event_id, &planned_backfills)
+            .await?;
+        let failed = reclassify_failed + backfill_failed;
+
+        self.finalize_organize_event(
+            event_id,
+            services.len(),
+            reclassified,
+            vault_registered,
+            vault_skipped_duplicate,
+            failed,
+        )?;
+
+        Ok(OrganizeServicesResponse {
+            service_ledger_enabled: true,
+            dry_run: false,
+            event_id: Some(event_id),
+            total_services: services.len(),
+            reclassified,
+            vault_registered,
+            vault_skipped_duplicate,
+            failed,
+            planned_reclassifications,
+            planned_backfills,
+        })
+    }
+
+    async fn apply_service_reclassifications(
+        &self,
+        event_id: i64,
+        plans: &[ServiceReclassifyPlan],
+    ) -> Result<(usize, usize), Error> {
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
+        for plan in plans {
+            let req_json = json!({
+                "service_id": plan.service_id,
+                "category": plan.to_category.as_str(),
+            });
+            let aid = self.store.upsert_action(
+                event_id,
+                &format!("service:reclassify:{}", plan.service_id),
+                TargetService::ServiceLedger.as_str(),
+                "service_reclassify",
+                &req_json,
+            )?;
+            match self
+                .clients
+                .service_ledger_patch_category(plan.service_id, plan.to_category)
+                .await
+            {
+                Ok(updated) => {
+                    let val = serde_json::to_value(&updated).unwrap_or(Value::Null);
+                    self.store.mark_action_succeeded(
+                        aid,
+                        Some(&plan.service_id.to_string()),
+                        Some(&val),
+                    )?;
+                    succeeded += 1;
+                }
+                Err(err) => {
+                    self.store.mark_action_failed(aid, &err)?;
+                    failed += 1;
+                }
+            }
+        }
+        Ok((succeeded, failed))
+    }
+
+    async fn apply_vault_backfills(
+        &self,
+        event_id: i64,
+        plans: &[VaultBackfillPlan],
+    ) -> Result<(usize, usize, usize), Error> {
+        let mut registered = 0usize;
+        let mut skipped_duplicate = 0usize;
+        let mut failed = 0usize;
+        for plan in plans {
+            let Some(payload) = build_service_upsert_payload(
+                &plan.service_name,
+                plan.website_url.as_deref(),
+                &plan.source,
+                plan.category,
+            ) else {
+                continue;
+            };
+            let aid = self.store.upsert_action(
+                event_id,
+                &format!("service:vault_backfill:{}", plan.cipher_id),
+                TargetService::ServiceLedger.as_str(),
+                "service_upsert",
+                &payload,
+            )?;
+            match self.clients.service_ledger_upsert(&payload).await {
+                Ok(res) => {
+                    if !res.duplicate
+                        && let Some(new_id) = res
+                            .remote_id
+                            .as_deref()
+                            .and_then(|id| id.parse::<i64>().ok())
+                        && let Err(link_err) = self
+                            .clients
+                            .service_ledger_confirm_vault_link(new_id, &plan.cipher_id)
+                            .await
+                    {
+                        tracing::warn!(
+                            service_id = new_id,
+                            cipher_id = %plan.cipher_id,
+                            error = %link_err,
+                            "failed to confirm vault link after backfill"
+                        );
+                    }
+                    self.store.mark_action_succeeded(
+                        aid,
+                        res.remote_id.as_deref(),
+                        Some(&res.response_json),
+                    )?;
+                    if res.duplicate {
+                        skipped_duplicate += 1;
+                    } else {
+                        registered += 1;
+                    }
+                }
+                Err(err) => {
+                    self.store.mark_action_failed(aid, &err)?;
+                    failed += 1;
+                }
+            }
+        }
+        Ok((registered, skipped_duplicate, failed))
+    }
+
+    fn finalize_organize_event(
+        &self,
+        event_id: i64,
+        total_services: usize,
+        reclassified: usize,
+        vault_registered: usize,
+        vault_skipped_duplicate: usize,
+        failed: usize,
+    ) -> Result<(), Error> {
+        let event_status = if failed > 0 {
+            if reclassified + vault_registered + vault_skipped_duplicate > 0 {
+                "partial_failure"
+            } else {
+                "failed"
+            }
+        } else {
+            "succeeded"
+        };
+        let summary = if failed > 0 {
+            format!(
+                "サービス台帳整理完了（再分類 {reclassified} 件 / Vault補完 {vault_registered} 件 / 重複 {vault_skipped_duplicate} 件 / 失敗 {failed} 件）"
+            )
+        } else {
+            format!(
+                "サービス台帳整理完了（再分類 {reclassified} 件 / Vault補完 {vault_registered} 件 / 重複 {vault_skipped_duplicate} 件）"
+            )
+        };
+        self.store.update_event_payload(
+            event_id,
+            &json!({
+                "total_services": total_services,
+                "reclassified": reclassified,
+                "vault_registered": vault_registered,
+                "vault_skipped_duplicate": vault_skipped_duplicate,
+                "failed": failed,
+            }),
+        )?;
+        self.store
+            .update_event_status(event_id, event_status, Some(&summary))
+    }
+
+    /// Reconciles `bank`, `securities`, and `credit_card` services in `service-ledger` against
+    /// `money-ledger` accounts and returns unregistered financial account candidates read-only.
+    /// Degrades gracefully when either `service-ledger` or `money-ledger` is not configured.
+    ///
+    /// # Errors
+    /// Returns `Error::Downstream` if a configured downstream API call fails.
+    pub async fn list_financial_account_candidates(
+        &self,
+    ) -> Result<FinancialAccountCandidatesResponse, Error> {
+        let service_ledger_enabled = self.config().service_ledger_url.is_some();
+        let money_ledger_enabled = self.config().money_ledger_url.is_some();
+        if !service_ledger_enabled {
+            return Ok(FinancialAccountCandidatesResponse {
+                service_ledger_enabled: false,
+                money_ledger_enabled,
+                total_financial_services: 0,
+                matched_accounts: 0,
+                unregistered_count: 0,
+                candidates: Vec::new(),
+                matched: Vec::new(),
+            });
+        }
+
+        let services = self
+            .clients
+            .service_ledger_list_services()
+            .await
+            .map_err(Error::Downstream)?;
+        let accounts = if money_ledger_enabled {
+            self.clients
+                .money_ledger_list_accounts()
+                .await
+                .map_err(Error::Downstream)?
+        } else {
+            Vec::new()
+        };
+
+        let recon = reconcile_financial_account_candidates(&services, &accounts);
+        Ok(FinancialAccountCandidatesResponse {
+            service_ledger_enabled: true,
+            money_ledger_enabled,
+            total_financial_services: recon.total_financial_services,
+            matched_accounts: recon.matched_accounts,
+            unregistered_count: recon.unregistered_count,
+            candidates: recon.candidates,
+            matched: recon.matched,
+        })
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OrganizeServicesRequest {
+    /// Preview planned category updates and Vaultwarden backfills without writing to `service-ledger`.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Reclassify existing `other` records in `service-ledger` (default `true`).
+    #[serde(default = "default_true")]
+    pub reclassify: bool,
+    /// Backfill unlinked major household/financial services from Vaultwarden sync cache (default `true`).
+    #[serde(default = "default_true")]
+    pub backfill_vault: bool,
+}
+
+impl Default for OrganizeServicesRequest {
+    fn default() -> Self {
+        Self {
+            dry_run: false,
+            reclassify: true,
+            backfill_vault: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrganizeServicesResponse {
+    pub service_ledger_enabled: bool,
+    pub dry_run: bool,
+    pub event_id: Option<i64>,
+    pub total_services: usize,
+    pub reclassified: usize,
+    pub vault_registered: usize,
+    pub vault_skipped_duplicate: usize,
+    pub failed: usize,
+    pub planned_reclassifications: Vec<ServiceReclassifyPlan>,
+    pub planned_backfills: Vec<VaultBackfillPlan>,
+}
+
+impl OrganizeServicesResponse {
+    fn disabled(dry_run: bool) -> Self {
+        Self {
+            service_ledger_enabled: false,
+            dry_run,
+            event_id: None,
+            total_services: 0,
+            reclassified: 0,
+            vault_registered: 0,
+            vault_skipped_duplicate: 0,
+            failed: 0,
+            planned_reclassifications: Vec::new(),
+            planned_backfills: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FinancialAccountCandidatesResponse {
+    pub service_ledger_enabled: bool,
+    pub money_ledger_enabled: bool,
+    pub total_financial_services: usize,
+    pub matched_accounts: usize,
+    pub unregistered_count: usize,
+    pub candidates: Vec<FinancialAccountCandidate>,
+    pub matched: Vec<MatchedFinancialAccount>,
 }
 
 fn sanitize_filename(raw: Option<&str>, kind: DetectedFileKind) -> String {

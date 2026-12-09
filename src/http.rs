@@ -4,6 +4,7 @@ use std::{convert::Infallible, time::Duration};
 
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{
         DefaultBodyLimit, FromRequest, Multipart, Path, Query, Request, State,
         multipart::MultipartRejection,
@@ -23,7 +24,7 @@ use crate::{
     db::PushNotification,
     domain::{MAX_UPLOAD_BYTES, MAX_UPLOAD_PHOTO_PAGES, NotificationInput, UploadedFilePart},
     error::Error,
-    orchestrator::Orchestrator,
+    orchestrator::{Orchestrator, OrganizeServicesRequest},
 };
 
 /// Allow small multipart framing overhead above [`MAX_UPLOAD_BYTES`] so the handler can return
@@ -86,6 +87,11 @@ pub fn api_router(state: AppState) -> Router {
         .route("/sync/gmail", post(sync_gmail))
         .route("/sync/gmail-services", post(sync_gmail_services))
         .route("/sync/market-prices", post(sync_market_prices))
+        .route("/services/organize", post(organize_services))
+        .route(
+            "/services/financial-account-candidates",
+            get(financial_account_candidates),
+        )
         .route("/events", get(events_or_sse))
         .route("/events/{id}", get(get_event))
         .route("/events/{id}/retry", post(retry_event))
@@ -242,6 +248,25 @@ async fn sync_gmail_services(State(orch): State<AppState>) -> Result<Json<Value>
 
 async fn sync_market_prices(State(orch): State<AppState>) -> Result<Json<Value>, Error> {
     let res = orch.sync_market_prices().await?;
+    Ok(Json(json!(res)))
+}
+
+async fn organize_services(
+    State(orch): State<AppState>,
+    body: Bytes,
+) -> Result<Json<Value>, Error> {
+    let req = if body.iter().all(u8::is_ascii_whitespace) {
+        OrganizeServicesRequest::default()
+    } else {
+        serde_json::from_slice::<OrganizeServicesRequest>(&body)
+            .map_err(|e| Error::Invalid(format!("invalid JSON body: {e}")))?
+    };
+    let res = orch.organize_services(&req).await?;
+    Ok(Json(json!(res)))
+}
+
+async fn financial_account_candidates(State(orch): State<AppState>) -> Result<Json<Value>, Error> {
+    let res = orch.list_financial_account_candidates().await?;
     Ok(Json(json!(res)))
 }
 

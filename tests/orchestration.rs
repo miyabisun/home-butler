@@ -1316,6 +1316,11 @@ async fn shoebox_account_opening_ingest_sync_duplicate_409_and_retry_503() {
         assert_eq!(services.len(), 1);
         assert_eq!(services[0].1["name"], json!("サンプル銀行"));
         assert_eq!(services[0].1["source"], json!("shoebox (書類 #201)"));
+        assert_eq!(
+            services[0].1["category"],
+            json!("bank"),
+            "shoebox account_opening registration must infer and send category"
+        );
         let serialized = services[0].1.to_string();
         assert!(!serialized.contains("SecretPass999"));
         assert!(!serialized.contains("1234567"));

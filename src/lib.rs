@@ -14,6 +14,7 @@ pub mod google_calendar;
 pub mod http;
 pub mod mcp;
 pub mod orchestrator;
+pub mod service_catalog;
 
 use axum::{
     Router,

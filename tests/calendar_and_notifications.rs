@@ -200,6 +200,7 @@ async fn spawn_mock_google(state: Arc<MockGoogleState>) -> String {
 struct MockTodoState {
     todos: Mutex<Vec<Value>>,
     next_id: AtomicUsize,
+    fail_complete: AtomicBool,
 }
 
 #[derive(Deserialize, Default)]
@@ -262,12 +263,42 @@ async fn mock_todo_list_post(
     Json(body)
 }
 
+async fn mock_todo_list_patch(
+    State(st): State<Arc<MockTodoState>>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> axum::response::Response {
+    if st.fail_complete.load(Ordering::SeqCst) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "upstream_down", "message": "todo-list temporarily unavailable"})),
+        )
+            .into_response();
+    }
+    let mut list = st.todos.lock().unwrap();
+    let Some(todo) = list
+        .iter_mut()
+        .find(|t| t.get("id").and_then(Value::as_str) == Some(id.as_str()))
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "not_found", "message": format!("todo {id} not found")})),
+        )
+            .into_response();
+    };
+    if body.get("done").and_then(Value::as_bool) == Some(true) {
+        todo["done_at"] = json!("2026-12-09T09:30:00Z");
+    }
+    (StatusCode::OK, Json(todo.clone())).into_response()
+}
+
 async fn spawn_mock_todo_list(state: Arc<MockTodoState>) -> String {
     let app = Router::new()
         .route(
             "/api/todos",
             get(mock_todo_list_get).post(mock_todo_list_post),
         )
+        .route("/api/todos/{id}", patch(mock_todo_list_patch))
         .with_state(state);
     spawn_router(app).await
 }
@@ -478,6 +509,7 @@ async fn todo_remind_at_fires_once_via_sse_and_ignores_future_or_done() {
             }),
         ]),
         next_id: AtomicUsize::new(3),
+        fail_complete: AtomicBool::new(false),
     });
     let todo_base = spawn_mock_todo_list(todo_state).await;
     let clock_now = Arc::new(Mutex::new(
@@ -662,5 +694,181 @@ async fn calendar_upsert_transient_failure_recovers_on_retry() {
         google_state.events.lock().unwrap().len(),
         1,
         "event created"
+    );
+}
+
+async fn assert_complete_todo_error_mappings(
+    client: &reqwest::Client,
+    app_url: &str,
+    todo_state: &MockTodoState,
+) {
+    let not_found_resp = client
+        .post(format!("{app_url}/api/todos/missing-todo/complete"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        not_found_resp.status(),
+        StatusCode::NOT_FOUND,
+        "missing todo must return 404"
+    );
+    let not_found_body: Value = not_found_resp.json().await.unwrap();
+    assert_eq!(
+        not_found_body["error"], "not_found",
+        "404 body must contain not_found error code"
+    );
+
+    todo_state.fail_complete.store(true, Ordering::SeqCst);
+    let err_resp = client
+        .post(format!("{app_url}/api/todos/todo-1/complete"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        err_resp.status(),
+        StatusCode::BAD_GATEWAY,
+        "upstream 503 must map to 502"
+    );
+    let err_body: Value = err_resp.json().await.unwrap();
+    assert_eq!(
+        err_body["error"], "downstream_error",
+        "502 body must contain downstream_error code"
+    );
+    todo_state.fail_complete.store(false, Ordering::SeqCst);
+
+    let bad_resp = client
+        .post(format!("{app_url}/api/todos/%20/complete"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        bad_resp.status(),
+        StatusCode::BAD_REQUEST,
+        "whitespace-only id must return 400"
+    );
+    let bad_body: Value = bad_resp.json().await.unwrap();
+    assert_eq!(
+        bad_body["error"], "invalid",
+        "400 body must contain invalid error code"
+    );
+}
+
+fn sample_complete_todo_state() -> Arc<MockTodoState> {
+    Arc::new(MockTodoState {
+        todos: Mutex::new(vec![
+            json!({
+                "id": "todo-1",
+                "title": "【SBI証券】本人確認手続きのお願い",
+                "due": "2026-12-11",
+                "done_at": null,
+                "body": "送信元: SBI証券 (info@sbisec.co.jp)"
+            }),
+            json!({
+                "id": "todo-2",
+                "title": "電気料金の確認",
+                "due": "2026-12-25",
+                "done_at": null,
+                "body": ""
+            }),
+        ]),
+        next_id: AtomicUsize::new(2),
+        fail_complete: AtomicBool::new(false),
+    })
+}
+
+#[tokio::test]
+async fn complete_todo_api_updates_briefing_cache_broadcasts_sse_and_maps_errors() {
+    let todo_state = sample_complete_todo_state();
+    let todo_base = spawn_mock_todo_list(todo_state.clone()).await;
+    let clock_now = Arc::new(Mutex::new(
+        OffsetDateTime::parse("2026-12-09T01:00:00Z", &Rfc3339).unwrap(),
+    ));
+    let cfg = Config {
+        todo_list_url: Some(todo_base),
+        calendar_remind_lead_days: 7,
+        tz: "Asia/Tokyo".to_owned(),
+        tz_offset: UtcOffset::from_hms(9, 0, 0).unwrap(),
+        ..Config::default()
+    };
+    let orch = Orchestrator::with_clock(
+        Arc::new(Store::open_in_memory().unwrap()),
+        cfg,
+        Arc::new(DummyQuotes),
+        Arc::new(move || *clock_now.lock().unwrap()),
+    )
+    .unwrap();
+    let app_url = spawn_router(home_butler::app(&orch)).await;
+    let client = reqwest::Client::new();
+
+    let initial: Value = client
+        .get(format!("{app_url}/api/briefing"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(initial["count"], 2, "initial briefing has 2 open todos");
+    assert_eq!(
+        initial["due_this_week"].as_array().unwrap().len(),
+        1,
+        "1 todo due within 7 days"
+    );
+    assert_eq!(
+        orch.cached_briefing().expect("briefing cached").count,
+        2,
+        "in-memory briefing cache populated"
+    );
+
+    assert_complete_todo_error_mappings(&client, &app_url, &todo_state).await;
+
+    let sse_resp = client
+        .get(format!("{app_url}/api/events"))
+        .header("accept", "text/event-stream")
+        .send()
+        .await
+        .unwrap();
+    let sse_task =
+        tokio::spawn(async move { read_sse_until(sse_resp, "event: briefing_updated").await });
+
+    let ok_resp = client
+        .post(format!("{app_url}/api/todos/todo-1/complete"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        ok_resp.status(),
+        StatusCode::OK,
+        "completing existing todo must return 200"
+    );
+    let ok_body: Value = ok_resp.json().await.unwrap();
+    assert_eq!(ok_body["todo"]["id"], "todo-1", "completed todo id");
+    assert!(
+        ok_body["todo"]["done_at"].as_str().is_some(),
+        "completed todo must include done_at"
+    );
+    assert_eq!(ok_body["briefing"]["count"], 1, "briefing count drops to 1");
+    assert_eq!(
+        ok_body["briefing"]["due_this_week"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0,
+        "completed due-this-week todo must be removed"
+    );
+    assert_eq!(ok_body["seq"], 1, "SSE seq incremented to 1");
+
+    let cached = orch.cached_briefing().expect("briefing cache updated");
+    assert_eq!(cached.count, 1, "briefing cache count immediately updated");
+    assert_eq!(cached.latest_seq, 1, "briefing cache latest_seq updated");
+    assert!(
+        cached.open_todos.iter().all(|t| t.id != "todo-1"),
+        "completed todo must not remain in cached open_todos"
+    );
+
+    let sse_text = sse_task.await.unwrap();
+    assert!(
+        sse_text.contains("event: briefing_updated") && sse_text.contains("todo-1"),
+        "SSE must broadcast briefing_updated event with completed todo_id: {sse_text}"
     );
 }

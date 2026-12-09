@@ -166,6 +166,14 @@ async fn handle_mock_llm(
             "occurred_on": "2026-05-10",
             "amount_masked": false
         })
+    } else if user_content.contains("acme-trust.co.jp") {
+        json!({
+            "kind": "important_notice",
+            "title": "本人確認手続きのお願い",
+            "due_date": "2026-05-25",
+            "summary": "期限までに本人確認書類をご提出ください。",
+            "amount_masked": false
+        })
     } else if user_content.contains("LLM誤判定テスト") {
         // Deliberately return important_notice for a non-actionable email to verify post-LLM demotion.
         json!({
@@ -1671,5 +1679,116 @@ async fn gmail_todo_filtering_suppresses_non_actionable_notices_and_preserves_ac
     assert_eq!(
         gmail_todo_count, 4,
         "external_key deduplication must prevent duplicate ToDos on rerun"
+    );
+}
+
+fn assert_todo_sender_attribution(
+    ds: &SharedDownstream,
+    key: &str,
+    expected_title: &str,
+    expected_body_prefix: &str,
+) {
+    let st = ds.lock().unwrap();
+    let todo = st
+        .todos
+        .iter()
+        .find(|t| t.get("external_key").and_then(Value::as_str) == Some(key))
+        .expect("expected todo for external_key");
+    assert_eq!(
+        todo["title"].as_str(),
+        Some(expected_title),
+        "todo title mismatch for {key}"
+    );
+    assert!(
+        todo["body"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with(expected_body_prefix),
+        "todo body must start with '{expected_body_prefix}' for {key}, got {:?}",
+        todo["body"].as_str()
+    );
+}
+
+#[tokio::test]
+async fn important_notice_enriches_todo_with_sender_service_name_for_subject_with_and_without_issuer()
+ {
+    let (base_url, ds) = start_mock_downstream().await;
+    let imap_messages = Arc::new(Mutex::new(vec![
+        (
+            1,
+            plain_mail(
+                "kyc-no-issuer@sbisec.co.jp",
+                "info@sbisec.co.jp",
+                "本人確認手続きのお願い",
+                "2026/05/15 までに本人確認書類のご提出をお願いいたします。",
+            ),
+        ),
+        (
+            2,
+            plain_mail(
+                "kyc-with-issuer@sbisec.co.jp",
+                "SBI証券 <info@sbisec.co.jp>",
+                "【SBI証券】本人確認手続きのお願い",
+                "2026/05/15 までに本人確認書類のご提出をお願いいたします。",
+            ),
+        ),
+        (
+            3,
+            plain_mail(
+                "kyc-llm-display@acme-trust.co.jp",
+                "\"Acme信託銀行 サポート\" <noreply@acme-trust.co.jp>",
+                "本人確認手続きのお願い",
+                "2026/05/25 までに本人確認書類のご提出をお願いいたします。",
+            ),
+        ),
+    ]));
+    let imap_addr = start_mock_imap_server(Arc::clone(&imap_messages), 9102).await;
+
+    let store = Arc::new(Store::open_in_memory().expect("in-memory db"));
+    let cfg = Config {
+        money_ledger_url: Some(base_url.clone()),
+        todo_list_url: Some(base_url.clone()),
+        shoebox_url: Some(base_url.clone()),
+        gmail_imap_host: imap_addr.clone(),
+        gmail_user: Some("test@gmail.com".to_owned()),
+        gmail_app_password: Some("test-app-pw".to_owned()),
+        llm_api_base: Some(format!("{base_url}/v1")),
+        ..Config::default()
+    };
+    let fixed_now = parse_timestamp_or_date("2026-05-10T02:00:00Z").unwrap();
+    let orch = Orchestrator::with_clock(
+        Arc::clone(&store),
+        cfg,
+        Arc::new(NoopQuotes),
+        Arc::new(move || fixed_now),
+    )
+    .expect("orchestrator")
+    .with_gmail_fetcher(Arc::new(ImapGmailFetcher::new_plain(
+        imap_addr,
+        "test@gmail.com".to_owned(),
+        "test-app-pw".to_owned(),
+    )));
+
+    let sync = orch.sync_gmail().await.expect("gmail sync must succeed");
+    assert_eq!(sync.processed, 3, "all 3 emails processed");
+    assert_eq!(sync.failed, 0, "no routing failures");
+
+    assert_todo_sender_attribution(
+        &ds,
+        "gmail:msg:kyc-no-issuer@sbisec.co.jp",
+        "【SBI証券】本人確認手続きのお願い",
+        "送信元: SBI証券 (info@sbisec.co.jp)\n",
+    );
+    assert_todo_sender_attribution(
+        &ds,
+        "gmail:msg:kyc-with-issuer@sbisec.co.jp",
+        "【SBI証券】本人確認手続きのお願い",
+        "送信元: SBI証券 (info@sbisec.co.jp)\n",
+    );
+    assert_todo_sender_attribution(
+        &ds,
+        "gmail:msg:kyc-llm-display@acme-trust.co.jp",
+        "【Acme信託銀行】本人確認手続きのお願い",
+        "送信元: Acme信託銀行 (noreply@acme-trust.co.jp)\n",
     );
 }

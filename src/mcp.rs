@@ -47,6 +47,12 @@ pub struct BriefingArgs {
     pub since_seq: Option<i64>,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TodoIdArgs {
+    pub id: String,
+}
+
 fn answer(result: Result<Value, Error>) -> CallToolResult {
     match result {
         Ok(value) => CallToolResult::structured(value),
@@ -125,6 +131,13 @@ impl HomeButlerMcp {
     )]
     async fn briefing_notify(&self, Parameters(_): Parameters<EmptyArgs>) -> CallToolResult {
         answer(self.orch.notify_morning_briefing().await.map(to_value))
+    }
+
+    #[tool(
+        description = "Mark a ToDo item as completed via todo-list, refresh the briefing cache, and broadcast an SSE briefing update."
+    )]
+    async fn todo_complete(&self, Parameters(args): Parameters<TodoIdArgs>) -> CallToolResult {
+        answer(self.orch.complete_todo(&args.id).await.map(to_value))
     }
 
     #[tool(

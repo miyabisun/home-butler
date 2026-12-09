@@ -14,6 +14,7 @@ use crate::{
         MoneyLedgerAccount, MoneyLedgerBill, MoneyLedgerHolding, MoneyLedgerImportReport,
         MoneyLedgerTransaction, RunwayReport, ServiceCategory, ShoeboxDocument, TodoItem,
     },
+    error::Error,
     google_calendar::{CalendarEvent, CalendarUpsertRequest, GoogleCalendarClient},
     service_catalog::{ServiceLedgerRecord, ServiceLedgerVaultItem},
 };
@@ -388,15 +389,66 @@ impl DownstreamClients {
     /// # Errors
     /// Returns an error on connection failure or non-2xx response.
     pub async fn todo_list_complete(&self, id: &str) -> Result<TodoItem, String> {
-        let base = Self::require_url(self.config.todo_list_url.as_deref(), "TODO_LIST_URL")?;
+        self.todo_list_complete_by_id(id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Marks an existing `ToDo` item as completed (`done: true`), preserving structured HTTP error
+    /// kinds (`Error::Invalid`, `Error::NotFound`, `Error::Downstream`).
+    ///
+    /// # Errors
+    /// Returns `Error::Invalid` for malformed IDs or HTTP 400, `Error::NotFound` for HTTP 404,
+    /// and `Error::Downstream` when `TODO_LIST_URL` is unset or upstream fails.
+    pub async fn todo_list_complete_by_id(&self, id: &str) -> Result<TodoItem, Error> {
+        let clean_id = validate_todo_id(id)?;
+        let base = self
+            .config
+            .todo_list_url
+            .as_deref()
+            .ok_or_else(|| Error::Downstream("TODO_LIST_URL is not configured".to_owned()))?;
         let resp = self
             .http
-            .patch(format!("{base}/api/todos/{id}"))
+            .patch(format!("{base}/api/todos/{clean_id}"))
             .json(&json!({"done": true}))
             .send()
             .await
-            .map_err(|e| format!("todo-list complete failed: {e}"))?;
-        parse_json_response(resp, "todo-list").await
+            .map_err(|e| Error::Downstream(format!("todo-list complete failed: {e}")))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| Error::Downstream(format!("todo-list read body failed: {e}")))?;
+        if status == reqwest::StatusCode::NOT_FOUND {
+            let detail = extract_error_detail(&text);
+            let msg = if detail.is_empty() {
+                format!("todo '{clean_id}' not found")
+            } else {
+                detail
+            };
+            return Err(Error::NotFound(msg));
+        }
+        if status == reqwest::StatusCode::BAD_REQUEST {
+            let detail = extract_error_detail(&text);
+            let msg = if detail.is_empty() {
+                format!("invalid todo id '{clean_id}'")
+            } else {
+                detail
+            };
+            return Err(Error::Invalid(msg));
+        }
+        if !status.is_success() {
+            let snippet: String = text.chars().take(240).collect();
+            return Err(Error::Downstream(format!(
+                "todo-list HTTP {status}: {snippet}"
+            )));
+        }
+        serde_json::from_str(&text).map_err(|e| {
+            Error::Downstream(format!(
+                "todo-list invalid JSON ({e}): {}",
+                &text[..text.len().min(160)]
+            ))
+        })
     }
 
     /// Uploads one PDF or one-or-more image `file` parts to `shoebox`.
@@ -669,6 +721,45 @@ impl DownstreamClients {
     }
 }
 
+/// Validates a `todo-list` item ID so it cannot traverse or inject URL path segments.
+///
+/// # Errors
+/// Returns `Error::Invalid` when empty, overly long, or containing path/query/control characters.
+pub fn validate_todo_id(raw: &str) -> Result<&str, Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(Error::Invalid("todo id must not be empty".to_owned()));
+    }
+    if trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '?' | '#' | '%')
+        })
+    {
+        return Err(Error::Invalid("invalid todo id".to_owned()));
+    }
+    Ok(trimmed)
+}
+
+fn extract_error_detail(body: &str) -> String {
+    if let Ok(parsed) = serde_json::from_str::<Value>(body) {
+        if let Some(msg) = parsed.get("message").and_then(Value::as_str) {
+            let trimmed = msg.trim();
+            if !trimmed.is_empty() {
+                return trimmed.chars().take(240).collect();
+            }
+        }
+        if let Some(err) = parsed.get("error").and_then(Value::as_str) {
+            let trimmed = err.trim();
+            if !trimmed.is_empty() {
+                return trimmed.chars().take(240).collect();
+            }
+        }
+    }
+    body.trim().chars().take(240).collect()
+}
+
 async fn parse_json_response<T: for<'de> Deserialize<'de>>(
     resp: reqwest::Response,
     service: &str,
@@ -794,5 +885,32 @@ impl MarketQuoteProvider for HttpMarketQuoteProvider {
                 as_of,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_todo_id_accepts_normal_ids_and_rejects_traversal_or_blank() {
+        assert_eq!(
+            validate_todo_id("todo-1").expect("valid slug"),
+            "todo-1",
+            "slug todo id must be accepted"
+        );
+        assert_eq!(
+            validate_todo_id("550e8400-e29b-41d4-a716-446655440000").expect("valid uuid"),
+            "550e8400-e29b-41d4-a716-446655440000",
+            "uuid todo id must be accepted"
+        );
+        for bad in [
+            "", "   ", "..", "../other", "a/b", "a\\b", "a?b=1", "a#frag", "a%2fb", "a b", "a\nb",
+        ] {
+            assert!(
+                matches!(validate_todo_id(bad), Err(Error::Invalid(_))),
+                "bad id '{bad}' must be rejected with Error::Invalid"
+            );
+        }
     }
 }

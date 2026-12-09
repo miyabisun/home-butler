@@ -752,4 +752,153 @@ describe("App dashboard and history flows", () => {
     expect(screen.getByText("朝ブリーフィング")).toBeTruthy();
     expect(screen.getByText("Google カレンダー / カレンダー登録")).toBeTruthy();
   });
+
+  it("completes briefing ToDo with in-progress feedback, error recovery retry, and empty state", async () => {
+    let failFirstComplete = true;
+    let resolvePending: (() => void) | null = null;
+
+    const twoTodosDashboard: DashboardResponse = {
+      ...sampleDashboard,
+      open_todos: [
+        {
+          id: "todo-kyc",
+          title: "【SBI証券】本人確認手続きのお願い",
+          url: "https://www.sbisec.co.jp/kyc",
+          due: "2026-05-31",
+          source: "gmail",
+          external_key: "gmail:msg:kyc@sbisec.co.jp",
+          done_at: null,
+          body: "送信元: SBI証券 (info@sbisec.co.jp)",
+        },
+        {
+          id: "todo-1",
+          title: "生活費口座 へ 2026-05-26 15:00 までに ¥35,000 入金する",
+          url: null,
+          due: "2026-05-26",
+          source: "home-butler",
+          external_key: "shortfall:1:7",
+          done_at: null,
+          body: "",
+        },
+      ],
+    };
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url === "/api/dashboard") {
+          return new Response(JSON.stringify(twoTodosDashboard), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url === "/api/todos/todo-kyc/complete" && init?.method === "POST") {
+          if (failFirstComplete) {
+            failFirstComplete = false;
+            return new Response(
+              JSON.stringify({
+                error: "downstream_error",
+                message: "todo-list temporarily unavailable",
+              }),
+              {
+                status: 502,
+                headers: { "content-type": "application/json" },
+              },
+            );
+          }
+          await new Promise<void>((resolve) => {
+            resolvePending = resolve;
+          });
+          return new Response(
+            JSON.stringify({
+              todo: {
+                ...twoTodosDashboard.open_todos[0],
+                done_at: "2026-05-10T05:00:00Z",
+              },
+              briefing: {
+                date: "2026-05-10",
+                latest_seq: 1,
+                count: 1,
+                open_todos: [twoTodosDashboard.open_todos[1]],
+                due_this_week: [],
+                unread_reminders: [],
+                notifications: [],
+              },
+              seq: 1,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url === "/api/todos/todo-1/complete" && init?.method === "POST") {
+          return new Response(
+            JSON.stringify({
+              todo: {
+                ...twoTodosDashboard.open_todos[1],
+                done_at: "2026-05-10T05:05:00Z",
+              },
+              briefing: {
+                date: "2026-05-10",
+                latest_seq: 2,
+                count: 0,
+                open_todos: [],
+                due_this_week: [],
+                unread_reminders: [],
+                notifications: [],
+              },
+              seq: 2,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      },
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(App);
+
+    const firstCompleteBtn = await screen.findByRole("button", {
+      name: "「【SBI証券】本人確認手続きのお願い」を完了にする",
+    });
+    await fireEvent.click(firstCompleteBtn);
+
+    // 1. Upstream 502 error renders inline alert with retry and dismiss controls.
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain(
+        "todo-list temporarily unavailable",
+      );
+    });
+
+    // 2. Retry shows in-progress state ("完了中…") and disables buttons until resolved.
+    const retryBtn = screen.getByRole("button", { name: "再試行" });
+    await fireEvent.click(retryBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText("完了中…")).toBeTruthy();
+    });
+    expect((firstCompleteBtn as HTMLButtonElement).disabled).toBe(true);
+
+    resolvePending!();
+
+    await waitFor(() => {
+      expect(screen.getByRole("status").textContent).toContain(
+        "「【SBI証券】本人確認手続きのお願い」を完了にしました（残り 1 件）",
+      );
+    });
+    expect(
+      screen.queryByRole("button", {
+        name: "「【SBI証券】本人確認手続きのお願い」を完了にする",
+      }),
+    ).toBeNull();
+
+    // 3. Completing the last ToDo transitions cleanly to the empty state.
+    const lastBtn = screen.getByRole("button", {
+      name: "「生活費口座 へ 2026-05-26 15:00 までに ¥35,000 入金する」を完了にする",
+    });
+    await fireEvent.click(lastBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText("未完了の ToDo はありません。")).toBeTruthy();
+    });
+  });
 });

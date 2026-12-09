@@ -15,12 +15,15 @@ use crate::{
         plan_shoebox_document_actions_at, sha256_hex, shoebox_document_url,
     },
     email_classifier::{
-        ClassificationSource, EmailClassification, classify_deterministic, validate_classification,
+        ClassificationSource, EmailClassification, classify_deterministic, infer_service_name,
+        validate_classification,
     },
-    email_parse::{EmailAttachment, ParsedEmail, parse_email_headers, parse_rfc822_email},
+    email_parse::{
+        EmailAttachment, ParsedEmail, extract_display_name, parse_email_headers, parse_rfc822_email,
+    },
     error::Error,
     gmail::DEFAULT_HEADER_CHUNK_SIZE,
-    gmail_service_audit::extract_service_candidate_from_headers,
+    gmail_service_audit::{clean_display_name, extract_service_candidate_from_headers},
     orchestrator::Orchestrator,
 };
 
@@ -844,7 +847,7 @@ impl Orchestrator {
                     .await
             }
             EmailClassification::ImportantNotice { .. } => {
-                self.route_important_notice(event_id, &ext_key, cls, evidence_url)
+                self.route_important_notice(event_id, email, &ext_key, cls, evidence_url)
                     .await
             }
             EmailClassification::ServiceRegistration { .. } => {
@@ -1328,6 +1331,7 @@ impl Orchestrator {
     async fn route_important_notice(
         &self,
         event_id: i64,
+        email: &ParsedEmail,
         ext_key: &str,
         cls: &EmailClassification,
         evidence_url: Option<&str>,
@@ -1341,27 +1345,32 @@ impl Orchestrator {
         else {
             return Ok((String::new(), false));
         };
+        let (enriched_title, enriched_body) =
+            enrich_important_notice_with_sender(email, title, summary);
         let link = evidence_url.or(url.as_deref());
         let planned = plan_important_notice_actions(
             ext_key,
-            title,
+            &enriched_title,
             due_date.as_deref(),
             link,
-            summary,
+            &enriched_body,
             self.calendar_horizon(),
         );
         let (_, failed) = self.execute_planned_actions_pub(event_id, &planned).await?;
         let calendar_only = planned.len() == 1 && planned[0].action_type == "calendar_upsert";
         if failed > 0 {
             if calendar_only {
-                Ok((format!("重要連絡 カレンダー登録失敗: {title}"), true))
+                Ok((
+                    format!("重要連絡 カレンダー登録失敗: {enriched_title}"),
+                    true,
+                ))
             } else {
-                Ok((format!("重要連絡 ToDo 登録失敗: {title}"), true))
+                Ok((format!("重要連絡 ToDo 登録失敗: {enriched_title}"), true))
             }
         } else if calendar_only {
-            Ok((format!("重要連絡 カレンダー登録: {title}"), false))
+            Ok((format!("重要連絡 カレンダー登録: {enriched_title}"), false))
         } else {
-            Ok((format!("重要連絡 ToDo 登録: {title}"), false))
+            Ok((format!("重要連絡 ToDo 登録: {enriched_title}"), false))
         }
     }
 
@@ -1584,6 +1593,67 @@ fn disabled_service_audit_response(
     }
 }
 
+/// Enriches an `ImportantNotice` title and body with the sender service name derived from
+/// `From` display name / domain so `ToDos` are identifiable even when the subject omits the issuer.
+#[must_use]
+pub fn enrich_important_notice_with_sender(
+    email: &ParsedEmail,
+    title: &str,
+    summary: &str,
+) -> (String, String) {
+    let trimmed_title = title.trim();
+    let base_title = if trimmed_title.is_empty() {
+        "重要なお知らせ"
+    } else {
+        trimmed_title
+    };
+    let sender_name = infer_service_name(email);
+    let cleaned_display =
+        extract_display_name(&email.from_raw).and_then(|d| clean_display_name(&d));
+
+    let enriched_title = match sender_name.as_deref() {
+        Some(sender) if !title_mentions_sender(base_title, sender, cleaned_display.as_deref()) => {
+            format!("【{sender}】{base_title}")
+        }
+        _ => base_title.to_owned(),
+    };
+
+    let from_email = email.from_email.trim();
+    let sender_line = match sender_name.as_deref() {
+        Some(sender) if !from_email.is_empty() && !sender.eq_ignore_ascii_case(from_email) => {
+            Some(format!("送信元: {sender} ({from_email})"))
+        }
+        Some(sender) => Some(format!("送信元: {sender}")),
+        None if !from_email.is_empty() => Some(format!("送信元: {from_email}")),
+        None => None,
+    };
+
+    let trimmed_summary = summary.trim();
+    let enriched_body = match sender_line {
+        Some(_) if trimmed_summary.starts_with("送信元:") => trimmed_summary.to_owned(),
+        Some(line) if trimmed_summary.is_empty() => line,
+        Some(line) => format!("{line}\n{trimmed_summary}"),
+        None => trimmed_summary.to_owned(),
+    };
+
+    (enriched_title, enriched_body)
+}
+
+fn title_mentions_sender(title: &str, sender: &str, cleaned_display: Option<&str>) -> bool {
+    let title_lower = title.to_ascii_lowercase();
+    let sender_lower = sender.to_ascii_lowercase();
+    if !sender_lower.is_empty() && title_lower.contains(&sender_lower) {
+        return true;
+    }
+    if let Some(display) = cleaned_display
+        && display.chars().count() >= 2
+        && title_lower.contains(&display.to_ascii_lowercase())
+    {
+        return true;
+    }
+    false
+}
+
 fn format_gmail_service_source(received_at: &str) -> String {
     if let Some(date) = parse_date_prefix(received_at) {
         let month = u8::from(date.month());
@@ -1636,6 +1706,119 @@ mod tests {
         assert!(
             find_matching_tentative_card_tx(&txs, 4980, "2026-05-13").is_none(),
             "tx older than ±24h must not match"
+        );
+    }
+
+    fn mk_email(from_raw: &str, from_email: &str, from_domain: &str, subject: &str) -> ParsedEmail {
+        ParsedEmail {
+            mailbox: "INBOX".to_owned(),
+            uidvalidity: 1,
+            uid: 1,
+            message_id: "notice-1@test".to_owned(),
+            from_raw: from_raw.to_owned(),
+            from_email: from_email.to_owned(),
+            from_domain: from_domain.to_owned(),
+            subject: subject.to_owned(),
+            received_at: "2026-05-10T00:00:00Z".to_owned(),
+            has_list_unsubscribe: false,
+            body_text: String::new(),
+            attachments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn enriches_important_notice_when_subject_omits_sender_name() {
+        let known = mk_email(
+            "info@sbisec.co.jp",
+            "info@sbisec.co.jp",
+            "sbisec.co.jp",
+            "本人確認手続きのお願い",
+        );
+        let (title, body) = enrich_important_notice_with_sender(
+            &known,
+            "本人確認手続きのお願い",
+            "2026/05/31 までに提出してください。",
+        );
+        assert_eq!(
+            title, "【SBI証券】本人確認手続きのお願い",
+            "known domain sender must prefix subject lacking service name"
+        );
+        assert_eq!(
+            body, "送信元: SBI証券 (info@sbisec.co.jp)\n2026/05/31 までに提出してください。",
+            "body must include sender service and address"
+        );
+
+        let display = mk_email(
+            "\"Acme証券 カスタマーサポート\" <noreply@acme-sec.jp>",
+            "noreply@acme-sec.jp",
+            "acme-sec.jp",
+            "本人確認手続きのお願い",
+        );
+        let (title2, body2) =
+            enrich_important_notice_with_sender(&display, "本人確認手続きのお願い", "");
+        assert_eq!(
+            title2, "【Acme証券】本人確認手続きのお願い",
+            "cleaned From display name must prefix subject"
+        );
+        assert_eq!(
+            body2, "送信元: Acme証券 (noreply@acme-sec.jp)",
+            "empty summary still carries sender line"
+        );
+
+        let domain_only = mk_email(
+            "noreply@mail.example-bank.co.jp",
+            "noreply@mail.example-bank.co.jp",
+            "mail.example-bank.co.jp",
+            "本人確認手続きのお願い",
+        );
+        let (title3, body3) = enrich_important_notice_with_sender(
+            &domain_only,
+            "本人確認手続きのお願い",
+            "手続きが必要です。",
+        );
+        assert_eq!(
+            title3, "【example-bank.co.jp】本人確認手続きのお願い",
+            "root domain must be used as fallback sender name"
+        );
+        assert!(
+            body3.starts_with("送信元: example-bank.co.jp (noreply@mail.example-bank.co.jp)\n"),
+            "body must carry root domain sender line"
+        );
+    }
+
+    #[test]
+    fn preserves_title_when_subject_already_mentions_sender_and_still_annotates_body() {
+        let sbi = mk_email(
+            "SBI証券 <info@sbisec.co.jp>",
+            "info@sbisec.co.jp",
+            "sbisec.co.jp",
+            "【SBI証券】本人確認手続きのお願い",
+        );
+        let (title, body) = enrich_important_notice_with_sender(
+            &sbi,
+            "【SBI証券】本人確認手続きのお願い",
+            "書類を提出してください。",
+        );
+        assert_eq!(
+            title, "【SBI証券】本人確認手続きのお願い",
+            "must not double-prefix when sender name is already in title"
+        );
+        assert_eq!(
+            body, "送信元: SBI証券 (info@sbisec.co.jp)\n書類を提出してください。",
+            "body still records explicit sender attribution"
+        );
+
+        let jcb = mk_email(
+            "JCB <info@jcb.co.jp>",
+            "info@jcb.co.jp",
+            "jcb.co.jp",
+            "【JCB】カード利用停止のお知らせ",
+        );
+        let (title_jcb, _) =
+            enrich_important_notice_with_sender(&jcb, "【JCB】カード利用停止のお知らせ", "確認");
+        assert_eq!(
+            title_jcb, "【JCB】カード利用停止のお知らせ",
+            "must not double-prefix when cleaned display name is already in title"
         );
     }
 }

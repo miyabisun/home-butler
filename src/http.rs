@@ -75,6 +75,7 @@ pub fn api_router(state: AppState) -> Router {
         .route("/dashboard", get(get_dashboard))
         .route("/briefing", get(get_briefing))
         .route("/briefing/notify", post(notify_briefing))
+        .route("/todos/{id}/complete", post(complete_todo))
         .route(
             "/ingest/file",
             post(ingest_file).layer(DefaultBodyLimit::max(MULTIPART_BODY_LIMIT_BYTES)),
@@ -233,6 +234,14 @@ async fn get_briefing(
 
 async fn notify_briefing(State(orch): State<AppState>) -> Result<Json<Value>, Error> {
     let res = orch.notify_morning_briefing().await?;
+    Ok(Json(json!(res)))
+}
+
+async fn complete_todo(
+    State(orch): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, Error> {
+    let res = orch.complete_todo(&id).await?;
     Ok(Json(json!(res)))
 }
 

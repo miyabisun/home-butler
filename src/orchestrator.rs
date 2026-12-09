@@ -4,7 +4,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use rmcp::schemars;
@@ -51,6 +51,7 @@ pub struct Orchestrator {
     llm: Option<Arc<dyn LlmClassifier>>,
     clock: Clock,
     notify_tx: broadcast::Sender<PushNotification>,
+    briefing_cache: Arc<Mutex<Option<BriefingResponse>>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -154,6 +155,14 @@ pub struct BriefingNotifyResponse {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct TodoCompleteResponse {
+    pub todo: TodoItem,
+    pub briefing: BriefingResponse,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ServiceHealth {
     pub money_ledger: String,
     pub todo_list: String,
@@ -253,7 +262,24 @@ impl Orchestrator {
             llm,
             clock,
             notify_tx,
+            briefing_cache: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// Returns the most recently computed briefing snapshot cached in memory, if any.
+    #[must_use]
+    pub fn cached_briefing(&self) -> Option<BriefingResponse> {
+        self.briefing_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn store_cached_briefing(&self, briefing: &BriefingResponse) {
+        *self
+            .briefing_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(briefing.clone());
     }
 
     /// Subscribes to live smartphone push notifications for SSE delivery.
@@ -1689,7 +1715,8 @@ impl Orchestrator {
         })
     }
 
-    /// Builds the current briefing snapshot (latest `seq`, unread reminders, due-this-week, open `ToDos`).
+    /// Builds the current briefing snapshot (latest `seq`, unread reminders, due-this-week, open `ToDos`)
+    /// and updates the in-memory briefing cache.
     ///
     /// # Errors
     /// Returns `Error::Downstream` if `todo-list` is configured and unreachable.
@@ -1702,7 +1729,107 @@ impl Orchestrator {
         } else {
             Vec::new()
         };
-        self.build_briefing_from_todos(open_todos, since_seq.unwrap_or(0))
+        let requested_since = since_seq.unwrap_or(0);
+        let briefing = self.build_briefing_from_todos(open_todos, requested_since)?;
+        if requested_since == 0 {
+            self.store_cached_briefing(&briefing);
+        } else {
+            let full_notifications = self.store.list_push_notifications_since(0, 50)?;
+            let full_unread = full_notifications
+                .iter()
+                .filter(|n| n.kind == "todo_remind")
+                .cloned()
+                .collect();
+            let cached = BriefingResponse {
+                unread_reminders: full_unread,
+                notifications: full_notifications,
+                ..briefing.clone()
+            };
+            self.store_cached_briefing(&cached);
+        }
+        Ok(briefing)
+    }
+
+    /// Marks a `ToDo` item as completed via `todo-list`, immediately recalculates and updates the
+    /// briefing cache, and broadcasts a `briefing_updated` notification to SSE subscribers.
+    ///
+    /// # Errors
+    /// Returns `Error::Invalid` for malformed IDs, `Error::NotFound` if the `ToDo` does not exist
+    /// upstream, or `Error::Downstream` if `todo-list` is unconfigured or fails.
+    pub async fn complete_todo(&self, id: &str) -> Result<TodoCompleteResponse, Error> {
+        let completed = self.clients.todo_list_complete_by_id(id).await?;
+        let open_todos = match self.clients.todo_list_list(Some(false), None, None).await {
+            Ok(items) => items
+                .into_iter()
+                .filter(|t| t.id != completed.id && t.done_at.is_none())
+                .collect(),
+            Err(err) => {
+                tracing::warn!(
+                    todo_id = %completed.id,
+                    error = %err,
+                    "failed to refresh open todos after completion; updating cached briefing locally"
+                );
+                self.cached_briefing()
+                    .map(|b| {
+                        b.open_todos
+                            .into_iter()
+                            .filter(|t| t.id != completed.id)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
+        };
+
+        let pre_briefing = self.build_briefing_from_todos(open_todos, 0)?;
+        let title = format!("ToDo 完了: {}", completed.title);
+        let body = format!("未完了 ToDo: 残り {} 件", pre_briefing.count);
+        let notif_payload = json!({
+            "action": "todo_completed",
+            "todo_id": completed.id,
+            "todo_title": completed.title,
+            "date": pre_briefing.date,
+            "count": pre_briefing.count,
+            "due_this_week_count": pre_briefing.due_this_week.len(),
+            "open_todos": pre_briefing.open_todos,
+            "due_this_week": pre_briefing.due_this_week,
+        });
+        let notif = self.publish_push_notification(
+            "briefing_updated",
+            None,
+            &title,
+            &body,
+            completed.url.as_deref(),
+            &notif_payload,
+        )?;
+        let seq = notif.as_ref().map(|n| n.seq);
+        let latest_seq = self.store.latest_push_notification_seq()?;
+        let updated_notifications = self.store.list_push_notifications_since(0, 50)?;
+        let briefing = BriefingResponse {
+            latest_seq,
+            notifications: updated_notifications,
+            ..pre_briefing
+        };
+        self.store_cached_briefing(&briefing);
+
+        let _ = self.store.create_event(
+            "todo_complete",
+            HOME_BUTLER_SOURCE,
+            None,
+            &title,
+            &json!({
+                "todo_id": completed.id,
+                "todo_title": completed.title,
+                "remaining_count": briefing.count,
+                "seq": seq,
+            }),
+            "succeeded",
+        )?;
+
+        Ok(TodoCompleteResponse {
+            todo: completed,
+            briefing,
+            seq,
+        })
     }
 
     fn build_briefing_from_todos(
@@ -1758,6 +1885,8 @@ impl Orchestrator {
         };
 
         if open_todos.is_empty() {
+            let empty_briefing = self.build_briefing_from_todos(Vec::new(), 0)?;
+            self.store_cached_briefing(&empty_briefing);
             return Ok(BriefingNotifyResponse {
                 status: "empty".to_owned(),
                 count: 0,
@@ -1805,6 +1934,7 @@ impl Orchestrator {
             notifications: updated_notifications,
             ..pre_briefing
         };
+        self.store_cached_briefing(&briefing);
 
         let _ = self.store.create_event(
             "morning_briefing",

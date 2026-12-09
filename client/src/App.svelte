@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import {
+    completeTodo,
     fetchDashboard,
     rerunEvent,
     retryEvent,
@@ -27,6 +28,10 @@
   let loadError = $state<string | null>(null);
   let busyAction = $state<string | null>(null);
   let retryingId = $state<number | null>(null);
+  let completingTodoId = $state<string | null>(null);
+  let todoNotice = $state<string | null>(null);
+  let todoError = $state<string | null>(null);
+  let failedTodoId = $state<string | null>(null);
   let lastIngest = $state<FileIngestResponse | null>(null);
   let ingestError = $state<string | null>(null);
   let lastServiceAudit = $state<GmailServiceAuditResponse | null>(null);
@@ -133,6 +138,37 @@
     }
   }
 
+  async function handleCompleteTodo(todoId: string) {
+    completingTodoId = todoId;
+    todoError = null;
+    failedTodoId = null;
+    todoNotice = null;
+    try {
+      const res = await completeTodo(todoId);
+      if (dashboard) {
+        dashboard = {
+          ...dashboard,
+          open_todos: res.briefing.open_todos,
+          moneytree_sync_pending: res.briefing.open_todos.some(
+            (t) => t.external_key === "home-butler:moneytree-sync",
+          ),
+        };
+      }
+      todoNotice = `「${res.todo.title}」を完了にしました（残り ${res.briefing.count} 件）`;
+    } catch (err) {
+      failedTodoId = todoId;
+      todoError =
+        err instanceof Error ? err.message : "ToDo の完了に失敗しました";
+    } finally {
+      completingTodoId = null;
+    }
+  }
+
+  function dismissTodoError() {
+    todoError = null;
+    failedTodoId = null;
+  }
+
   async function handleGmailServicesSync() {
     busyAction = "gmail_services";
     serviceAuditError = null;
@@ -212,6 +248,21 @@
 
   onMount(() => {
     void loadDashboard();
+    if (typeof EventSource === "undefined") {
+      return;
+    }
+    let source: EventSource | null = null;
+    try {
+      source = new EventSource("/api/events?stream=true");
+      source.addEventListener("briefing_updated", () => {
+        void loadDashboard();
+      });
+    } catch {
+      source = null;
+    }
+    return () => {
+      source?.close();
+    };
   });
 </script>
 
@@ -306,7 +357,11 @@
   {:else if loadError && !dashboard}
     <div class="alert-banner" role="alert">
       <span>ダッシュボードの読み込みに失敗しました: {loadError}</span>
-      <button type="button" class="btn" onclick={() => void loadDashboard()}>
+      <button
+        type="button"
+        class="btn btn-primary"
+        onclick={() => void loadDashboard()}
+      >
         再読込
       </button>
     </div>
@@ -330,11 +385,17 @@
         <OverviewTab
           {dashboard}
           {busyAction}
+          {completingTodoId}
+          {todoNotice}
+          {todoError}
+          {failedTodoId}
           {lastIngest}
           {ingestError}
           {lastServiceAudit}
           {serviceAuditError}
           onUpload={(files) => void handleUpload(files)}
+          onCompleteTodo={(id) => void handleCompleteTodo(id)}
+          onDismissTodoError={dismissTodoError}
           onReconcileCheck={() => void handleReconcileCheck()}
           onShoeboxSync={() => void handleShoeboxSync()}
           onGmailServicesSync={() => void handleGmailServicesSync()}

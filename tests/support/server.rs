@@ -5,11 +5,19 @@ use std::{
     fs::File,
     net::TcpListener,
     process::{Child, Command, Stdio},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-use axum::{Json, Router, routing::get};
+use axum::{
+    Json, Router,
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::IntoResponse,
+    routing::{get, patch},
+};
 use home_butler::db::{GmailServiceCursorUpdate, NewGmailMessageRecord, Store};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -65,9 +73,19 @@ fn sample_runway_json() -> serde_json::Value {
     })
 }
 
-fn sample_todos_json() -> serde_json::Value {
-    json!([
-        {
+fn sample_todos_vec() -> Vec<Value> {
+    vec![
+        json!({
+            "id": "todo-kyc",
+            "title": "【SBI証券】本人確認手続きのお願い",
+            "url": "https://www.sbisec.co.jp/kyc",
+            "due": "2026-05-31",
+            "source": "gmail",
+            "external_key": "gmail:msg:kyc@sbisec.co.jp",
+            "done_at": null,
+            "body": "送信元: SBI証券 (info@sbisec.co.jp)\n2026/05/31 までに本人確認書類をご提出ください。"
+        }),
+        json!({
             "id": "todo-1",
             "title": "生活費口座 へ 2026-05-26 15:00 までに ¥35,000 入金する",
             "url": null,
@@ -76,8 +94,8 @@ fn sample_todos_json() -> serde_json::Value {
             "external_key": "shortfall:1:7",
             "done_at": null,
             "body": "家賃引落の不足分"
-        },
-        {
+        }),
+        json!({
             "id": "todo-2",
             "title": "水道局 の支払い（¥4,500）",
             "url": "http://127.0.0.1:5001/documents/42",
@@ -87,8 +105,13 @@ fn sample_todos_json() -> serde_json::Value {
             "external_key": "shoebox:doc:42",
             "done_at": null,
             "body": "5月分水道料金"
-        }
-    ])
+        }),
+    ]
+}
+
+#[derive(Deserialize, Default)]
+struct MockTodoQuery {
+    done: Option<bool>,
 }
 
 fn sample_documents_json() -> serde_json::Value {
@@ -141,7 +164,67 @@ fn sample_documents_json() -> serde_json::Value {
     ])
 }
 
+type TodoStore = Arc<Mutex<Vec<Value>>>;
+
+async fn mock_list_todos(
+    State(st): State<TodoStore>,
+    Query(q): Query<MockTodoQuery>,
+) -> Json<Vec<Value>> {
+    let list = st.lock().unwrap().clone();
+    let filtered = list
+        .into_iter()
+        .filter(|t| {
+            q.done.is_none_or(|done_filter| {
+                let is_done = t.get("done_at").is_some_and(|v| !v.is_null());
+                is_done == done_filter
+            })
+        })
+        .collect();
+    Json(filtered)
+}
+
+async fn mock_create_todo(State(st): State<TodoStore>) -> (StatusCode, Json<Value>) {
+    let item = json!({
+        "id": "todo-99",
+        "title": "電力会社 の支払い（¥6,200）",
+        "url": "http://127.0.0.1:5001/documents/43",
+        "due": "2026-05-31",
+        "source": "home-butler",
+        "external_key": "shoebox:doc:43",
+        "done_at": null,
+        "body": "5月分電気料金"
+    });
+    let mut list = st.lock().unwrap();
+    if !list.iter().any(|t| t["id"] == "todo-99") {
+        list.push(item.clone());
+    }
+    (StatusCode::CREATED, Json(item))
+}
+
+async fn mock_patch_todo(
+    State(st): State<TodoStore>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> axum::response::Response {
+    let mut list = st.lock().unwrap();
+    let Some(todo) = list
+        .iter_mut()
+        .find(|t| t.get("id").and_then(Value::as_str) == Some(id.as_str()))
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "not_found", "message": format!("todo {id} not found")})),
+        )
+            .into_response();
+    };
+    if body.get("done").and_then(Value::as_bool) == Some(true) {
+        todo["done_at"] = json!("2026-05-10T09:30:00Z");
+    }
+    (StatusCode::OK, Json(todo.clone())).into_response()
+}
+
 async fn start_mock_downstream() -> String {
+    let todos_state: TodoStore = Arc::new(Mutex::new(sample_todos_vec()));
     let router = Router::new()
         .route("/api/health", get(|| async { Json(json!({"status": "ok"})) }))
         .route("/api/runway", get(|| async { Json(sample_runway_json()) }))
@@ -151,12 +234,12 @@ async fn start_mock_downstream() -> String {
                 let name = body.get("name").and_then(Value::as_str).unwrap_or("");
                 if name == "東京電力" {
                     return (
-                        axum::http::StatusCode::CONFLICT,
+                        StatusCode::CONFLICT,
                         Json(json!({"code": "duplicate", "existing_id": 10})),
                     );
                 }
                 (
-                    axum::http::StatusCode::CREATED,
+                    StatusCode::CREATED,
                     Json(json!({"id": 55, "name": name, "source": "Gmail (2026-05)"})),
                 )
             }),
@@ -180,33 +263,16 @@ async fn start_mock_downstream() -> String {
         )
         .route(
             "/api/bills",
-            get(|| async { Json(json!([])) }).post(|| async {
-                (axum::http::StatusCode::CREATED, Json(json!({"id": 10})))
-            }),
+            get(|| async { Json(json!([])) })
+                .post(|| async { (StatusCode::CREATED, Json(json!({"id": 10}))) }),
         )
-        .route(
-            "/api/todos",
-            get(|| async { Json(sample_todos_json()) }).post(|| async {
-                (
-                    axum::http::StatusCode::CREATED,
-                    Json(json!({
-                        "id": "todo-99",
-                        "title": "電力会社 の支払い（¥6,200）",
-                        "url": "http://127.0.0.1:5001/documents/43",
-                        "due": "2026-05-31",
-                        "source": "home-butler",
-                        "external_key": "shoebox:doc:43",
-                        "done_at": null,
-                        "body": "5月分電気料金"
-                    })),
-                )
-            }),
-        )
+        .route("/api/todos", get(mock_list_todos).post(mock_create_todo))
+        .route("/api/todos/{id}", patch(mock_patch_todo))
         .route(
             "/api/documents",
             get(|| async { Json(sample_documents_json()) }).post(|| async {
                 (
-                    axum::http::StatusCode::CREATED,
+                    StatusCode::CREATED,
                     Json(json!({
                         "id": 43,
                         "source_filename": "photo-1.jpg",
@@ -224,7 +290,8 @@ async fn start_mock_downstream() -> String {
                     })),
                 )
             }),
-        );
+        )
+        .with_state(todos_state);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

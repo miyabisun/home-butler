@@ -133,6 +133,22 @@ export interface DashboardResponse {
   stale_accounts: StaleAccount[];
 }
 
+export interface BriefingResponse {
+  date: string;
+  latest_seq: number;
+  count: number;
+  open_todos: TodoItem[];
+  due_this_week: TodoItem[];
+  unread_reminders: unknown[];
+  notifications: unknown[];
+}
+
+export interface TodoCompleteResponse {
+  todo: TodoItem;
+  briefing: BriefingResponse;
+  seq?: number | null;
+}
+
 export interface FileIngestResponse {
   event_id: number;
   detected_kind: string;
@@ -223,6 +239,18 @@ export async function rerunEvent(eventId: number): Promise<EventWithActions> {
   return parseJson<EventWithActions>(resp);
 }
 
+export async function completeTodo(
+  todoId: string,
+): Promise<TodoCompleteResponse> {
+  const resp = await fetch(
+    `/api/todos/${encodeURIComponent(todoId)}/complete`,
+    {
+      method: "POST",
+    },
+  );
+  return parseJson<TodoCompleteResponse>(resp);
+}
+
 export function formatYen(amount: number): string {
   const sign = amount < 0 ? "-" : "";
   return `${sign}¥${Math.abs(Math.trunc(amount)).toLocaleString("ja-JP")}`;
@@ -293,6 +321,8 @@ export function eventTypeLabel(eventType: string): string {
       return "リマインド通知";
     case "morning_briefing":
       return "朝ブリーフィング";
+    case "todo_complete":
+      return "ToDo完了";
     case "market_prices":
       return "時価更新";
     case "notification":

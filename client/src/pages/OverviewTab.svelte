@@ -11,11 +11,17 @@
   interface Props {
     dashboard: DashboardResponse;
     busyAction: string | null;
+    completingTodoId: string | null;
+    todoNotice: string | null;
+    todoError: string | null;
+    failedTodoId: string | null;
     lastIngest: FileIngestResponse | null;
     ingestError: string | null;
     lastServiceAudit: GmailServiceAuditResponse | null;
     serviceAuditError: string | null;
     onUpload: (files: File[]) => void;
+    onCompleteTodo: (todoId: string) => void;
+    onDismissTodoError: () => void;
     onReconcileCheck: () => void;
     onShoeboxSync: () => void;
     onGmailServicesSync: () => void;
@@ -25,11 +31,17 @@
   let {
     dashboard,
     busyAction,
+    completingTodoId,
+    todoNotice,
+    todoError,
+    failedTodoId,
     lastIngest,
     ingestError,
     lastServiceAudit,
     serviceAuditError,
     onUpload,
+    onCompleteTodo,
+    onDismissTodoError,
     onReconcileCheck,
     onShoeboxSync,
     onGmailServicesSync,
@@ -145,7 +157,7 @@
     <p class="kpi-sub tabular-nums">
       要確認 {dashboard.review_count ?? 0} 件
       {#if dashboard.moneytree_sync_pending}
-        ・<span class="badge badge-accent">突合催促あり</span>
+        ・<span class="badge badge-warning">突合催促あり</span>
       {/if}
       {#if dashboard.stale_accounts.length > 0}
         ・<span class="badge badge-danger"
@@ -268,7 +280,7 @@
           Gmail サービス棚卸し
         </h2>
         {#if auditSummary}
-          <span class="badge" class:badge-accent={!auditSummary.completed}>
+          <span class="badge" class:badge-warning={!auditSummary.completed}>
             {auditSummary.completed ? "走査完了" : "途中まで走査済"}
           </span>
         {:else}
@@ -359,7 +371,7 @@
             <li class="item-row">
               <div class="item-row-head">
                 <span class="item-title">{stale.account_key}</span>
-                <span class="badge badge-accent">
+                <span class="badge badge-warning">
                   {stale.flag_kind === "unconfirmed_bill"
                     ? "未確定請求"
                     : "残高要確認"}
@@ -381,15 +393,48 @@
       <h2 id="todos-heading" class="section-title">未完 ToDo</h2>
       <span class="badge tabular-nums">{dashboard.open_todos.length} 件</span>
     </div>
+    {#if todoError}
+      <div class="alert-banner" role="alert" style="margin-bottom: var(--sp-3)">
+        <span>ToDo 完了エラー: {todoError}</span>
+        <div class="toolbar">
+          {#if failedTodoId}
+            <button
+              type="button"
+              class="btn btn-sm"
+              disabled={completingTodoId !== null}
+              onclick={() => failedTodoId && onCompleteTodo(failedTodoId)}
+            >
+              再試行
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="btn btn-quiet btn-sm"
+            onclick={onDismissTodoError}
+          >
+            閉じる
+          </button>
+        </div>
+      </div>
+    {/if}
+    {#if todoNotice}
+      <div
+        class="success-banner"
+        role="status"
+        style="margin-bottom: var(--sp-3)"
+      >
+        {todoNotice}
+      </div>
+    {/if}
     {#if dashboard.service_health.todo_list === "error"}
       <p class="muted">todo-list から取得できませんでした。</p>
     {:else if dashboard.open_todos.length === 0}
       <p class="muted">未完了の ToDo はありません。</p>
     {:else}
       <ul class="item-list">
-        {#each dashboard.open_todos.slice(0, 8) as todo (todo.id)}
-          <li class="item-row">
-            <div class="item-row-head">
+        {#each dashboard.open_todos as todo (todo.id)}
+          <li class="todo-row" data-todo-id={todo.id}>
+            <div class="todo-main">
               {#if todo.url}
                 <a
                   class="item-title"
@@ -402,17 +447,28 @@
               {:else}
                 <span class="item-title">{todo.title}</span>
               {/if}
+              <div class="item-meta tabular-nums">
+                {#if todo.due}
+                  <span>期限: {todo.due}</span>
+                {/if}
+                {#if todo.remind_at}
+                  <span>通知: {todo.remind_at.replace("T", " ")}</span>
+                {/if}
+                {#if todo.source}
+                  <span>{todo.source}</span>
+                {/if}
+              </div>
             </div>
-            <div class="item-meta tabular-nums">
-              {#if todo.due}
-                <span>期限: {todo.due}</span>
-              {/if}
-              {#if todo.remind_at}
-                <span>通知: {todo.remind_at.replace("T", " ")}</span>
-              {/if}
-              {#if todo.source}
-                <span>{todo.source}</span>
-              {/if}
+            <div class="todo-action">
+              <button
+                type="button"
+                class="btn btn-sm"
+                disabled={completingTodoId !== null}
+                aria-label={`「${todo.title}」を完了にする`}
+                onclick={() => onCompleteTodo(todo.id)}
+              >
+                {completingTodoId === todo.id ? "完了中…" : "完了"}
+              </button>
             </div>
           </li>
         {/each}

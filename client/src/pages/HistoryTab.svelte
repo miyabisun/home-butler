@@ -185,14 +185,14 @@
             <span class="item-title">{ev.summary}</span>
             <div class="toolbar">
               {#if clsKind}
-                <span class="badge badge-accent"
+                <span class="badge badge-primary"
                   >{classificationLabel(clsKind)}</span
                 >
               {/if}
               <span
                 class="badge"
-                class:badge-danger={ev.status === "failed" ||
-                  ev.status === "partial_failure"}
+                class:badge-danger={ev.status === "failed"}
+                class:badge-warning={ev.status === "partial_failure"}
               >
                 {statusLabel(ev.status)}
               </span>

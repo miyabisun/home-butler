@@ -1687,7 +1687,7 @@ pub(crate) fn infer_known_domain_service_name(domain: &str, from_raw: &str) -> O
     crate::service_catalog::canonical_name_for_domain(domain).and_then(sanitize_service_name)
 }
 
-fn infer_service_name(email: &ParsedEmail) -> Option<String> {
+pub(crate) fn infer_service_name(email: &ParsedEmail) -> Option<String> {
     let domain = email.from_domain.as_str();
     if let Some(known) = infer_known_domain_service_name(domain, &email.from_raw) {
         return Some(known);

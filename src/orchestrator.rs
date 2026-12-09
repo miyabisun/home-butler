@@ -14,7 +14,9 @@ use time::{Date, Duration, OffsetDateTime, format_description::well_known::Rfc33
 use tokio::sync::broadcast;
 
 use crate::{
-    clients::{DownstreamClients, MarketQuoteProvider, ShoeboxUploadPart},
+    clients::{
+        DownstreamClients, MarketQuoteProvider, ServiceLedgerUpsertResult, ShoeboxUploadPart,
+    },
     config::Config,
     db::{EventAction, EventWithActions, GmailServiceCursor, PushNotification, Store},
     domain::{
@@ -31,8 +33,9 @@ use crate::{
     gmail::{GmailFetcher, ImapGmailFetcher},
     google_calendar::{CalendarEvent, CalendarUpsertRequest},
     service_catalog::{
-        FinancialAccountCandidate, MatchedFinancialAccount, ServiceReclassifyPlan,
-        VaultBackfillPlan, plan_service_reclassifications, plan_vault_major_service_backfills,
+        FinancialAccountCandidate, MatchedFinancialAccount, ServiceLedgerRecord,
+        ServiceReclassifyPlan, VaultBackfillPlan, VaultLinkPlan, plan_existing_service_vault_links,
+        plan_service_reclassifications, plan_vault_major_service_backfills,
         reconcile_financial_account_candidates,
     },
 };
@@ -1932,6 +1935,8 @@ impl Orchestrator {
                     .clients
                     .service_ledger_upsert(&action.request_json)
                     .await?;
+                self.try_auto_link_vault_for_service(&res, &action.request_json)
+                    .await;
                 self.store
                     .mark_action_succeeded(
                         action.id,
@@ -1941,6 +1946,7 @@ impl Orchestrator {
                     .map_err(|e| e.to_string())
             }
             "service_reclassify" => self.execute_service_reclassify_action(action).await,
+            "service_vault_link" => self.execute_service_vault_link_action(action).await,
             "calendar_upsert" => {
                 let req: CalendarUpsertRequest =
                     serde_json::from_value(action.request_json.clone())
@@ -2045,8 +2051,83 @@ impl Orchestrator {
             .map_err(|e| e.to_string())
     }
 
-    /// Bulk-reclassifies existing `other` records in `service-ledger` and optionally backfills
-    /// unlinked major services from `service-ledger`'s Vaultwarden sync cache.
+    async fn execute_service_vault_link_action(&self, action: &EventAction) -> Result<(), String> {
+        let service_id = action
+            .request_json
+            .get("service_id")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| "missing service_id in service_vault_link action".to_owned())?;
+        let cipher_id = action
+            .request_json
+            .get("cipher_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing cipher_id in service_vault_link action".to_owned())?;
+        let updated = self
+            .clients
+            .service_ledger_confirm_vault_link(service_id, cipher_id)
+            .await?;
+        let val = serde_json::to_value(&updated).unwrap_or(Value::Null);
+        self.store
+            .mark_action_succeeded(action.id, Some(&service_id.to_string()), Some(&val))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Best-effort cross-domain Vaultwarden auto-linking after a service upsert (Gmail / Shoebox).
+    /// Silently skips when `SERVICE_LEDGER_URL` is unset or when Vaultwarden cache is unavailable.
+    pub(crate) async fn try_auto_link_vault_for_service(
+        &self,
+        res: &ServiceLedgerUpsertResult,
+        payload: &Value,
+    ) {
+        if self.config().service_ledger_url.is_none() {
+            return;
+        }
+        let Some(service_id) = res
+            .remote_id
+            .as_deref()
+            .and_then(|id| id.parse::<i64>().ok())
+        else {
+            return;
+        };
+        let Ok(vault_items) = self.clients.service_ledger_list_vault_items().await else {
+            return;
+        };
+        if vault_items.is_empty() {
+            return;
+        }
+        let services = if let Ok(mut list) = self.clients.service_ledger_list_services().await {
+            if !list.iter().any(|s| s.id == service_id)
+                && let Some(rec) = synthetic_service_record(service_id, payload)
+            {
+                list.push(rec);
+            }
+            list
+        } else {
+            let Some(rec) = synthetic_service_record(service_id, payload) else {
+                return;
+            };
+            vec![rec]
+        };
+        let plans = plan_existing_service_vault_links(&services, &vault_items);
+        for plan in plans.into_iter().filter(|p| p.service_id == service_id) {
+            if let Err(err) = self
+                .clients
+                .service_ledger_confirm_vault_link(plan.service_id, &plan.cipher_id)
+                .await
+            {
+                tracing::warn!(
+                    service_id = plan.service_id,
+                    cipher_id = %plan.cipher_id,
+                    error = %err,
+                    "failed to auto-confirm vault link after service upsert"
+                );
+            }
+        }
+    }
+
+    /// Bulk-reclassifies existing unclassified/misclassified records in `service-ledger`,
+    /// confirms cross-domain Vaultwarden links for existing services, and backfills unlinked
+    /// major services from `service-ledger`'s Vaultwarden sync cache.
     /// Idempotent and degrades gracefully when `service-ledger` is not configured.
     ///
     /// # Errors
@@ -2069,12 +2150,21 @@ impl Orchestrator {
         } else {
             Vec::new()
         };
-        let planned_backfills = if req.backfill_vault {
-            let vault_items = self
-                .clients
+        let link_vault = req.link_vault_enabled();
+        let vault_items = if link_vault || req.backfill_vault {
+            self.clients
                 .service_ledger_list_vault_items()
                 .await
-                .map_err(Error::Downstream)?;
+                .map_err(Error::Downstream)?
+        } else {
+            Vec::new()
+        };
+        let planned_vault_links = if link_vault {
+            plan_existing_service_vault_links(&services, &vault_items)
+        } else {
+            Vec::new()
+        };
+        let planned_backfills = if req.backfill_vault {
             plan_vault_major_service_backfills(&services, &vault_items)
         } else {
             Vec::new()
@@ -2087,10 +2177,12 @@ impl Orchestrator {
                 event_id: None,
                 total_services: services.len(),
                 reclassified: 0,
+                vault_linked: 0,
                 vault_registered: 0,
                 vault_skipped_duplicate: 0,
                 failed: 0,
                 planned_reclassifications,
+                planned_vault_links,
                 planned_backfills,
             });
         }
@@ -2103,6 +2195,7 @@ impl Orchestrator {
             &json!({
                 "total_services": services.len(),
                 "planned_reclassifications": planned_reclassifications.len(),
+                "planned_vault_links": planned_vault_links.len(),
                 "planned_backfills": planned_backfills.len(),
             }),
             "pending",
@@ -2111,30 +2204,35 @@ impl Orchestrator {
         let (reclassified, reclassify_failed) = self
             .apply_service_reclassifications(event_id, &planned_reclassifications)
             .await?;
+        let (vault_linked, link_failed) = self
+            .apply_vault_links(event_id, &planned_vault_links)
+            .await?;
         let (vault_registered, vault_skipped_duplicate, backfill_failed) = self
             .apply_vault_backfills(event_id, &planned_backfills)
             .await?;
-        let failed = reclassify_failed + backfill_failed;
-
-        self.finalize_organize_event(
-            event_id,
-            services.len(),
+        let counts = OrganizeRunCounts {
+            total_services: services.len(),
             reclassified,
+            vault_linked,
             vault_registered,
             vault_skipped_duplicate,
-            failed,
-        )?;
+            failed: reclassify_failed + link_failed + backfill_failed,
+        };
+
+        self.finalize_organize_event(event_id, counts)?;
 
         Ok(OrganizeServicesResponse {
             service_ledger_enabled: true,
             dry_run: false,
             event_id: Some(event_id),
-            total_services: services.len(),
-            reclassified,
-            vault_registered,
-            vault_skipped_duplicate,
-            failed,
+            total_services: counts.total_services,
+            reclassified: counts.reclassified,
+            vault_linked: counts.vault_linked,
+            vault_registered: counts.vault_registered,
+            vault_skipped_duplicate: counts.vault_skipped_duplicate,
+            failed: counts.failed,
             planned_reclassifications,
+            planned_vault_links,
             planned_backfills,
         })
     }
@@ -2181,6 +2279,48 @@ impl Orchestrator {
         Ok((succeeded, failed))
     }
 
+    async fn apply_vault_links(
+        &self,
+        event_id: i64,
+        plans: &[VaultLinkPlan],
+    ) -> Result<(usize, usize), Error> {
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
+        for plan in plans {
+            let req_json = json!({
+                "service_id": plan.service_id,
+                "cipher_id": plan.cipher_id,
+            });
+            let aid = self.store.upsert_action(
+                event_id,
+                &format!("service:vault_link:{}:{}", plan.service_id, plan.cipher_id),
+                TargetService::ServiceLedger.as_str(),
+                "service_vault_link",
+                &req_json,
+            )?;
+            match self
+                .clients
+                .service_ledger_confirm_vault_link(plan.service_id, &plan.cipher_id)
+                .await
+            {
+                Ok(updated) => {
+                    let val = serde_json::to_value(&updated).unwrap_or(Value::Null);
+                    self.store.mark_action_succeeded(
+                        aid,
+                        Some(&plan.service_id.to_string()),
+                        Some(&val),
+                    )?;
+                    succeeded += 1;
+                }
+                Err(err) => {
+                    self.store.mark_action_failed(aid, &err)?;
+                    failed += 1;
+                }
+            }
+        }
+        Ok((succeeded, failed))
+    }
+
     async fn apply_vault_backfills(
         &self,
         event_id: i64,
@@ -2207,18 +2347,17 @@ impl Orchestrator {
             )?;
             match self.clients.service_ledger_upsert(&payload).await {
                 Ok(res) => {
-                    if !res.duplicate
-                        && let Some(new_id) = res
-                            .remote_id
-                            .as_deref()
-                            .and_then(|id| id.parse::<i64>().ok())
+                    if let Some(target_id) = res
+                        .remote_id
+                        .as_deref()
+                        .and_then(|id| id.parse::<i64>().ok())
                         && let Err(link_err) = self
                             .clients
-                            .service_ledger_confirm_vault_link(new_id, &plan.cipher_id)
+                            .service_ledger_confirm_vault_link(target_id, &plan.cipher_id)
                             .await
                     {
                         tracing::warn!(
-                            service_id = new_id,
+                            service_id = target_id,
                             cipher_id = %plan.cipher_id,
                             error = %link_err,
                             "failed to confirm vault link after backfill"
@@ -2247,14 +2386,14 @@ impl Orchestrator {
     fn finalize_organize_event(
         &self,
         event_id: i64,
-        total_services: usize,
-        reclassified: usize,
-        vault_registered: usize,
-        vault_skipped_duplicate: usize,
-        failed: usize,
+        counts: OrganizeRunCounts,
     ) -> Result<(), Error> {
-        let event_status = if failed > 0 {
-            if reclassified + vault_registered + vault_skipped_duplicate > 0 {
+        let applied = counts.reclassified
+            + counts.vault_linked
+            + counts.vault_registered
+            + counts.vault_skipped_duplicate;
+        let event_status = if counts.failed > 0 {
+            if applied > 0 {
                 "partial_failure"
             } else {
                 "failed"
@@ -2262,23 +2401,33 @@ impl Orchestrator {
         } else {
             "succeeded"
         };
-        let summary = if failed > 0 {
+        let summary = if counts.failed > 0 {
             format!(
-                "サービス台帳整理完了（再分類 {reclassified} 件 / Vault補完 {vault_registered} 件 / 重複 {vault_skipped_duplicate} 件 / 失敗 {failed} 件）"
+                "サービス台帳整理完了（再分類 {} 件 / Vault紐付け {} 件 / Vault補完 {} 件 / 重複 {} 件 / 失敗 {} 件）",
+                counts.reclassified,
+                counts.vault_linked,
+                counts.vault_registered,
+                counts.vault_skipped_duplicate,
+                counts.failed
             )
         } else {
             format!(
-                "サービス台帳整理完了（再分類 {reclassified} 件 / Vault補完 {vault_registered} 件 / 重複 {vault_skipped_duplicate} 件）"
+                "サービス台帳整理完了（再分類 {} 件 / Vault紐付け {} 件 / Vault補完 {} 件 / 重複 {} 件）",
+                counts.reclassified,
+                counts.vault_linked,
+                counts.vault_registered,
+                counts.vault_skipped_duplicate
             )
         };
         self.store.update_event_payload(
             event_id,
             &json!({
-                "total_services": total_services,
-                "reclassified": reclassified,
-                "vault_registered": vault_registered,
-                "vault_skipped_duplicate": vault_skipped_duplicate,
-                "failed": failed,
+                "total_services": counts.total_services,
+                "reclassified": counts.reclassified,
+                "vault_linked": counts.vault_linked,
+                "vault_registered": counts.vault_registered,
+                "vault_skipped_duplicate": counts.vault_skipped_duplicate,
+                "failed": counts.failed,
             }),
         )?;
         self.store
@@ -2339,18 +2488,69 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct OrganizeRunCounts {
+    total_services: usize,
+    reclassified: usize,
+    vault_linked: usize,
+    vault_registered: usize,
+    vault_skipped_duplicate: usize,
+    failed: usize,
+}
+
+fn synthetic_service_record(service_id: i64, payload: &Value) -> Option<ServiceLedgerRecord> {
+    let name = payload.get("name").and_then(Value::as_str)?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some(ServiceLedgerRecord {
+        id: service_id,
+        name: name.to_owned(),
+        website_url: payload
+            .get("website_url")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        address_change_url: None,
+        change_method: "unknown".to_owned(),
+        address_status: "unknown".to_owned(),
+        category: payload
+            .get("category")
+            .and_then(Value::as_str)
+            .unwrap_or("other")
+            .to_owned(),
+        source: payload
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        note: String::new(),
+        vault_links: Vec::new(),
+    })
+}
+
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OrganizeServicesRequest {
-    /// Preview planned category updates and Vaultwarden backfills without writing to `service-ledger`.
+    /// Preview planned category updates, Vaultwarden links, and backfills without writing to `service-ledger`.
     #[serde(default)]
     pub dry_run: bool,
-    /// Reclassify existing `other` records in `service-ledger` (default `true`).
+    /// Reclassify existing `other` or known-misclassified records in `service-ledger` (default `true`).
     #[serde(default = "default_true")]
     pub reclassify: bool,
+    /// Confirm cross-domain / catalog-matched Vaultwarden links for existing services
+    /// (defaults to `backfill_vault`, which is `true`).
+    #[serde(default)]
+    pub link_vault: Option<bool>,
     /// Backfill unlinked major household/financial services from Vaultwarden sync cache (default `true`).
     #[serde(default = "default_true")]
     pub backfill_vault: bool,
+}
+
+impl OrganizeServicesRequest {
+    #[must_use]
+    pub fn link_vault_enabled(&self) -> bool {
+        self.link_vault.unwrap_or(self.backfill_vault)
+    }
 }
 
 impl Default for OrganizeServicesRequest {
@@ -2358,6 +2558,7 @@ impl Default for OrganizeServicesRequest {
         Self {
             dry_run: false,
             reclassify: true,
+            link_vault: None,
             backfill_vault: true,
         }
     }
@@ -2370,10 +2571,14 @@ pub struct OrganizeServicesResponse {
     pub event_id: Option<i64>,
     pub total_services: usize,
     pub reclassified: usize,
+    #[serde(default)]
+    pub vault_linked: usize,
     pub vault_registered: usize,
     pub vault_skipped_duplicate: usize,
     pub failed: usize,
     pub planned_reclassifications: Vec<ServiceReclassifyPlan>,
+    #[serde(default)]
+    pub planned_vault_links: Vec<VaultLinkPlan>,
     pub planned_backfills: Vec<VaultBackfillPlan>,
 }
 
@@ -2385,10 +2590,12 @@ impl OrganizeServicesResponse {
             event_id: None,
             total_services: 0,
             reclassified: 0,
+            vault_linked: 0,
             vault_registered: 0,
             vault_skipped_duplicate: 0,
             failed: 0,
             planned_reclassifications: Vec::new(),
+            planned_vault_links: Vec::new(),
             planned_backfills: Vec::new(),
         }
     }

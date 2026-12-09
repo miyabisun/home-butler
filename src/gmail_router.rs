@@ -375,6 +375,7 @@ impl Orchestrator {
         )?;
         match self.clients().service_ledger_upsert(&payload).await {
             Ok(res) => {
+                self.try_auto_link_vault_for_service(&res, &payload).await;
                 self.store().mark_action_succeeded(
                     aid,
                     res.remote_id.as_deref(),
@@ -1532,6 +1533,7 @@ impl Orchestrator {
         )?;
         match self.clients().service_ledger_upsert(&payload).await {
             Ok(res) => {
+                self.try_auto_link_vault_for_service(&res, &payload).await;
                 self.store().mark_action_succeeded(
                     aid,
                     res.remote_id.as_deref(),

@@ -707,15 +707,7 @@ pub fn normalize_service_origin(raw: &str) -> Option<String> {
         (authority, "")
     };
     let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty()
-        || host == "localhost"
-        || host == "127.0.0.1"
-        || host == "::1"
-        || host == "[::1]"
-        || host.starts_with("10.")
-        || host.starts_with("192.168.")
-        || host.starts_with("169.254.")
-    {
+    if host.is_empty() || crate::service_catalog::is_private_or_internal_host(&host) {
         return None;
     }
     if !port_raw.is_empty() {

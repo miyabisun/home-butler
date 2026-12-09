@@ -14,6 +14,10 @@ use home_butler::{
     config::Config,
     db::Store,
     domain::parse_timestamp_or_date,
+    gmail::{
+        GmailFetchResult, GmailFetcher, GmailHeaderChunk, GmailHeaderScanSummary, RawImapHeader,
+        RawImapMessage,
+    },
     orchestrator::{
         FinancialAccountCandidatesResponse, Orchestrator, OrganizeServicesRequest,
         OrganizeServicesResponse,
@@ -21,7 +25,7 @@ use home_butler::{
     service_catalog::{ServiceLedgerRecord, ServiceLedgerVaultItem, ServiceLedgerVaultLink},
 };
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::mpsc};
 
 struct NoopQuotes;
 impl MarketQuoteProvider for NoopQuotes {
@@ -50,12 +54,14 @@ struct MockLedgerState {
     services: Vec<ServiceLedgerRecord>,
     vault_items: Vec<ServiceLedgerVaultItem>,
     money_accounts: Vec<Value>,
+    shoebox_documents: Vec<Value>,
     patch_calls: usize,
     post_service_calls: usize,
     posted_service_payloads: Vec<Value>,
     confirm_link_calls: Vec<(i64, String)>,
     money_account_post_calls: usize,
     fail_patch_503: Arc<AtomicBool>,
+    fail_link_503: Arc<AtomicBool>,
 }
 
 type SharedState = Arc<Mutex<MockLedgerState>>;
@@ -198,6 +204,12 @@ async fn handle_confirm_vault_link(
 ) -> (StatusCode, Json<Value>) {
     let mut g = lock_state(&st);
     g.confirm_link_calls.push((service_id, cipher_id.clone()));
+    if g.fail_link_503.load(Ordering::SeqCst) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "temporary 503"})),
+        );
+    }
     let vault_item = g
         .vault_items
         .iter()
@@ -239,6 +251,12 @@ async fn start_mock_downstream(state: SharedState) -> String {
             put(handle_confirm_vault_link),
         )
         .route("/api/vaultwarden/items", get(handle_list_vault_items))
+        .route(
+            "/api/documents",
+            get(|State(st): State<SharedState>| async move {
+                Json(json!(lock_state(&st).shoebox_documents.clone()))
+            }),
+        )
         .route(
             "/api/accounts",
             get(|State(st): State<SharedState>| async move {
@@ -650,5 +668,619 @@ async fn organize_services_retry_recovers_failed_reclassify_action() {
         lock_state(&state).services[0].category,
         "bank",
         "retried reclassify must update category to bank"
+    );
+}
+
+#[tokio::test]
+async fn organize_services_retry_recovers_failed_vault_link_action() {
+    let fail_link = Arc::new(AtomicBool::new(true));
+    let state = Arc::new(Mutex::new(MockLedgerState {
+        services: vec![mk_service(
+            32,
+            "三菱UFJ eスマート証券",
+            Some("https://kabu.com"),
+            "securities",
+            "Gmail (2026-05)",
+        )],
+        vault_items: vec![mk_vault_item(
+            "c-kabu-cojp",
+            "s20.kabu.co.jp",
+            "https://s20.kabu.co.jp/members/",
+        )],
+        fail_link_503: Arc::clone(&fail_link),
+        ..MockLedgerState::default()
+    }));
+    let sl_url = start_mock_downstream(Arc::clone(&state)).await;
+    let orch = build_orchestrator(Some(sl_url), None);
+
+    let failed_run = orch
+        .organize_services(&OrganizeServicesRequest::default())
+        .await
+        .expect("organize returns structured result on per-item link failure");
+    assert_eq!(
+        (failed_run.failed, failed_run.vault_linked),
+        (1, 0),
+        "1 failed vault link expected"
+    );
+    let ev_id = failed_run.event_id.expect("audit event id");
+
+    fail_link.store(false, Ordering::SeqCst);
+    let retried = orch.retry_event(ev_id).await.expect("retry event");
+    assert_eq!(
+        retried.event.status, "succeeded",
+        "retried vault link event must succeed"
+    );
+    assert_eq!(
+        lock_state(&state).services[0].vault_links.len(),
+        1,
+        "retried vault link must confirm link on existing service"
+    );
+}
+
+fn seed_production_regression_fixture() -> MockLedgerState {
+    MockLedgerState {
+        services: vec![
+            mk_service(
+                32,
+                "三菱UFJ eスマート証券",
+                Some("https://kabu.com"),
+                "securities",
+                "Gmail (2026-05)",
+            ),
+            mk_service(
+                35,
+                "三菱UFJニコス",
+                Some("https://cr.mufg.jp"),
+                "credit_card",
+                "Gmail (2026-05)",
+            ),
+            mk_service(
+                23,
+                "セゾンカード",
+                Some("https://saisoncard.co.jp"),
+                "credit_card",
+                "Gmail (2026-05)",
+            ),
+            mk_service(
+                177,
+                "シン・エナジー",
+                Some("https://symenergy.co.jp"),
+                "utility",
+                "Gmail (2026-05)",
+            ),
+            mk_service(
+                104,
+                "au PAY マーケット (旧Wowma!)",
+                Some("https://wowma.jp"),
+                "payment",
+                "Gmail (2026-05)",
+            ),
+            mk_service(
+                127,
+                "あみあみ",
+                Some("https://amiami.com"),
+                "other",
+                "Gmail (2026-05)",
+            ),
+            mk_service(
+                187,
+                "Expedia.co.jp",
+                Some("https://expedia.com"),
+                "other",
+                "Gmail (2026-05)",
+            ),
+            mk_service(
+                226,
+                "DEV Community",
+                Some("https://dev.to"),
+                "other",
+                "Gmail (2026-05)",
+            ),
+        ],
+        vault_items: vec![
+            mk_vault_item(
+                "c-kabu-cojp",
+                "s20.kabu.co.jp",
+                "https://s20.kabu.co.jp/members/",
+            ),
+            mk_vault_item(
+                "c-dc-web",
+                "bkweb.dccard.co.jp",
+                "https://bkweb.dccard.co.jp/login",
+            ),
+            mk_vault_item("c-saison-id", "Saison ID", "https://www.saisonid.com/"),
+            mk_vault_item("c-sym-net", "SymEnergy", "https://www.symenergy.net/mypage"),
+            mk_vault_item("c-lan-router", "自宅ルーター", "http://192.168.1.1/admin"),
+            mk_vault_item("c-lan-ten", "内部サーバ", "10.0.0.5:8080"),
+            mk_vault_item("c-localhost", "Localhost App", "http://localhost:3000/"),
+            ServiceLedgerVaultItem {
+                cipher_id: "c-aws-key".to_owned(),
+                name: "AWS_ACCESS_KEY_ID".to_owned(),
+                uris: Vec::new(),
+                url: String::new(),
+            },
+            ServiceLedgerVaultItem {
+                cipher_id: "c-paypay-tok".to_owned(),
+                name: "PAYPAY_API_TOKEN".to_owned(),
+                uris: Vec::new(),
+                url: String::new(),
+            },
+            ServiceLedgerVaultItem {
+                cipher_id: "c-smbc-key".to_owned(),
+                name: "SMBC_API_KEY".to_owned(),
+                uris: vec!["https://smbc.co.jp".to_owned()],
+                url: String::new(),
+            },
+        ],
+        ..MockLedgerState::default()
+    }
+}
+
+fn parse_mcp_json_response(raw: &str) -> Value {
+    if let Ok(val) = serde_json::from_str::<Value>(raw) {
+        return val;
+    }
+    for line in raw.lines() {
+        if let Some(data) = line.strip_prefix("data:") {
+            let trimmed = data.trim();
+            if !trimmed.is_empty()
+                && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+            {
+                return val;
+            }
+        }
+    }
+    panic!("failed to parse MCP response body: {raw}");
+}
+
+async fn call_mcp_services_organize(
+    client: &reqwest::Client,
+    mcp_url: &str,
+    session_id: &str,
+    req_id: u64,
+    args: Value,
+) -> OrganizeServicesResponse {
+    let resp = client
+        .post(mcp_url)
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-session-id", session_id)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "tools/call",
+            "params": {
+                "name": "services_organize",
+                "arguments": args
+            }
+        }))
+        .send()
+        .await
+        .expect("mcp tools/call services_organize");
+    assert!(
+        resp.status().is_success(),
+        "MCP services_organize HTTP call must succeed: {}",
+        resp.status()
+    );
+    let body_text = resp.text().await.expect("mcp response text");
+    let rpc = parse_mcp_json_response(&body_text);
+    let content_text = rpc["result"]["content"][0]["text"]
+        .as_str()
+        .expect("MCP tool text payload");
+    serde_json::from_str(content_text).expect("parse OrganizeServicesResponse from MCP tool output")
+}
+
+async fn init_mcp_session(client: &reqwest::Client, mcp_url: &str) -> String {
+    let init_resp = client
+        .post(mcp_url)
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "0.1.0" }
+            }
+        }))
+        .send()
+        .await
+        .expect("mcp initialize");
+    assert!(
+        init_resp.status().is_success(),
+        "MCP initialize must succeed"
+    );
+    let session_id = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("mcp-session-id header")
+        .to_owned();
+
+    let _ = client
+        .post(mcp_url)
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-session-id", &session_id)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }))
+        .send()
+        .await
+        .expect("mcp initialized notification");
+    session_id
+}
+
+fn assert_production_regression_state(state: &SharedState) {
+    let g = lock_state(state);
+    assert_eq!(
+        g.post_service_calls, 0,
+        "existing services, private IPs, and API tokens must produce 0 POST /api/services calls"
+    );
+    let mut links = g.confirm_link_calls.clone();
+    links.sort();
+    assert_eq!(
+        links,
+        vec![
+            (23, "c-saison-id".to_owned()),
+            (32, "c-kabu-cojp".to_owned()),
+            (35, "c-dc-web".to_owned()),
+            (177, "c-sym-net".to_owned()),
+        ],
+        "all 4 cross-domain vault items must confirm links on their existing service IDs"
+    );
+    let wowma = g
+        .services
+        .iter()
+        .find(|s| s.id == 104)
+        .expect("au PAY market record");
+    assert_eq!(
+        wowma.category, "shopping",
+        "au PAY マーケット must be fixed from payment to shopping"
+    );
+}
+
+#[tokio::test]
+async fn organize_services_cross_domain_links_prefix_fix_and_filters_over_http_and_mcp() {
+    let state = Arc::new(Mutex::new(seed_production_regression_fixture()));
+    let base_url = start_mock_downstream(Arc::clone(&state)).await;
+    let orch = build_orchestrator(Some(base_url), None);
+
+    let api_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind api listener");
+    let api_addr = api_listener.local_addr().expect("api addr");
+    let app = home_butler::app(&orch);
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(api_listener, app).await;
+    });
+    let client = reqwest::Client::new();
+    let mcp_url = format!("http://{api_addr}/mcp");
+    let session_id = init_mcp_session(&client, &mcp_url).await;
+
+    let mcp_dry = call_mcp_services_organize(
+        &client,
+        &mcp_url,
+        &session_id,
+        2,
+        json!({ "dry_run": true }),
+    )
+    .await;
+    assert!(mcp_dry.dry_run, "MCP dry_run must be true");
+    assert_eq!(
+        (
+            mcp_dry.planned_reclassifications.len(),
+            mcp_dry.planned_vault_links.len(),
+            mcp_dry.planned_backfills.len()
+        ),
+        (4, 4, 0),
+        "expected 4 reclassifications, 4 cross-domain vault links, and 0 duplicate/private/token backfills"
+    );
+    assert_eq!(
+        {
+            let g = lock_state(&state);
+            g.patch_calls + g.post_service_calls + g.confirm_link_calls.len()
+        },
+        0,
+        "dry_run must perform zero mutations"
+    );
+
+    let run1: OrganizeServicesResponse = client
+        .post(format!("http://{api_addr}/api/services/organize"))
+        .send()
+        .await
+        .expect("organize run1")
+        .json()
+        .await
+        .expect("organize run1 json");
+    assert_eq!(
+        (
+            run1.reclassified,
+            run1.vault_linked,
+            run1.vault_registered,
+            run1.failed
+        ),
+        (4, 4, 0, 0),
+        "run1 must reclassify 4 records, confirm 4 cross-domain links, and create 0 duplicates"
+    );
+    assert_production_regression_state(&state);
+
+    let mcp_run2 = call_mcp_services_organize(&client, &mcp_url, &session_id, 3, json!({})).await;
+    assert_eq!(
+        (
+            mcp_run2.reclassified,
+            mcp_run2.vault_linked,
+            mcp_run2.vault_registered,
+            mcp_run2.vault_skipped_duplicate
+        ),
+        (0, 0, 0, 0),
+        "second run must be strictly idempotent"
+    );
+    {
+        let g = lock_state(&state);
+        assert_eq!(
+            (
+                g.patch_calls,
+                g.post_service_calls,
+                g.confirm_link_calls.len()
+            ),
+            (4, 0, 4),
+            "no extra writes allowed on idempotent rerun"
+        );
+    }
+
+    handle.abort();
+}
+
+struct StubGmailFetcher {
+    messages: Vec<RawImapMessage>,
+}
+
+impl GmailFetcher for StubGmailFetcher {
+    fn fetch_since<'a>(
+        &'a self,
+        mailbox: &'a str,
+        _last_uidvalidity: Option<u32>,
+        _last_uid: u32,
+    ) -> BoxFuture<'a, Result<GmailFetchResult, String>> {
+        let mailbox = mailbox.to_owned();
+        let messages = self.messages.clone();
+        Box::pin(async move {
+            Ok(GmailFetchResult {
+                mailbox,
+                uidvalidity: 1,
+                messages,
+            })
+        })
+    }
+
+    fn stream_headers_since<'a>(
+        &'a self,
+        mailbox: &'a str,
+        _last_uidvalidity: Option<u32>,
+        _last_uid: u32,
+        _chunk_size: usize,
+        tx: mpsc::Sender<GmailHeaderChunk>,
+    ) -> BoxFuture<'a, Result<GmailHeaderScanSummary, String>> {
+        let mailbox = mailbox.to_owned();
+        let headers: Vec<RawImapHeader> = self
+            .messages
+            .iter()
+            .map(|m| RawImapHeader {
+                uid: m.uid,
+                raw_headers: m.raw_rfc822.clone(),
+            })
+            .collect();
+        Box::pin(async move {
+            let max_uid = headers.iter().map(|m| m.uid).max().unwrap_or(0);
+            let total_uids = headers.len();
+            let _ = tx
+                .send(GmailHeaderChunk {
+                    mailbox: mailbox.clone(),
+                    uidvalidity: 1,
+                    headers,
+                    max_uid,
+                    is_last_chunk: true,
+                })
+                .await;
+            Ok(GmailHeaderScanSummary {
+                mailbox,
+                uidvalidity: 1,
+                total_uids,
+                chunks_sent: 1,
+            })
+        })
+    }
+}
+
+fn seed_gmail_and_shoebox_fixture() -> (MockLedgerState, Vec<RawImapMessage>) {
+    let state = MockLedgerState {
+        vault_items: vec![
+            mk_vault_item(
+                "c-kabu-cojp",
+                "s20.kabu.co.jp",
+                "https://s20.kabu.co.jp/members/",
+            ),
+            mk_vault_item(
+                "c-dc-web",
+                "bkweb.dccard.co.jp",
+                "https://bkweb.dccard.co.jp/login",
+            ),
+            mk_vault_item("c-sym-net", "SymEnergy", "https://www.symenergy.net/mypage"),
+        ],
+        shoebox_documents: vec![
+            json!({
+                "id": 701,
+                "display_name": "シン・エナジー口座開設のご案内.pdf",
+                "issuer": "シン・エナジー",
+                "doc_type": "account_opening",
+                "payment_status": "paid",
+                "created_at": "2026-05-10T09:00:00Z",
+                "updated_at": "2026-05-10T09:00:00Z"
+            }),
+            json!({
+                "id": 702,
+                "display_name": "au PAY マーケット会員登録完了.pdf",
+                "issuer": "au PAY マーケット (旧Wowma!)",
+                "doc_type": "account_opening",
+                "payment_status": "paid",
+                "created_at": "2026-05-10T09:05:00Z",
+                "updated_at": "2026-05-10T09:05:00Z"
+            }),
+        ],
+        ..MockLedgerState::default()
+    };
+
+    let messages = vec![
+        RawImapMessage {
+            uid: 10,
+            raw_rfc822: concat!(
+                "From: =?UTF-8?B?5LiJ6I+xVUZKIGXjgrnjg57jg7zjg4jopLzliLg=?= <info@kabu.com>\r\n",
+                "Subject: =?UTF-8?B?5Y+j5bqn6ZaL6Kit5a6M5LqG44Gu44GU5qGI5YaF?=\r\n",
+                "Message-ID: <kabu-reg-1@kabu.com>\r\n",
+                "Date: Sun, 10 May 2026 08:00:00 +0000\r\n",
+                "Content-Type: text/plain; charset=UTF-8\r\n",
+                "\r\n",
+                "口座開設完了のお知らせ\r\n"
+            )
+            .as_bytes()
+            .to_vec(),
+        },
+        RawImapMessage {
+            uid: 11,
+            raw_rfc822: concat!(
+                "From: au PAY Market <info@wowma.jp>\r\n",
+                "Subject: =?UTF-8?B?5Lya5ZOh55m76Yyy5a6M5LqG44Gu44GK55+l44KJ44Gb?=\r\n",
+                "Message-ID: <wowma-reg-1@wowma.jp>\r\n",
+                "Date: Sun, 10 May 2026 08:05:00 +0000\r\n",
+                "Content-Type: text/plain; charset=UTF-8\r\n",
+                "\r\n",
+                "会員登録完了のお知らせ\r\n"
+            )
+            .as_bytes()
+            .to_vec(),
+        },
+        RawImapMessage {
+            uid: 12,
+            raw_rfc822: concat!(
+                "From: MUFG NICOS <info@cr.mufg.jp>\r\n",
+                "Subject: =?UTF-8?B?5Lya5ZOh55m76Yyy5a6M5LqG44Gu44GK55+l44KJ44Gb?=\r\n",
+                "Message-ID: <nicos-reg-1@cr.mufg.jp>\r\n",
+                "Date: Sun, 10 May 2026 08:10:00 +0000\r\n",
+                "Content-Type: text/plain; charset=UTF-8\r\n",
+                "\r\n",
+                "会員登録完了のお知らせ。ご利用開始ありがとうございます。\r\n"
+            )
+            .as_bytes()
+            .to_vec(),
+        },
+    ];
+    (state, messages)
+}
+
+#[tokio::test]
+async fn gmail_and_shoebox_auto_registration_apply_catalog_and_cross_domain_vault_links() {
+    let (fixture, messages) = seed_gmail_and_shoebox_fixture();
+    let state = Arc::new(Mutex::new(fixture));
+    let base_url = start_mock_downstream(Arc::clone(&state)).await;
+
+    let store = Arc::new(Store::open_in_memory().expect("in-memory db"));
+    let cfg = Config {
+        service_ledger_url: Some(base_url.clone()),
+        shoebox_url: Some(base_url),
+        gmail_user: Some("test@example.com".to_owned()),
+        gmail_app_password: Some("app-pass".to_owned()),
+        ..Config::default()
+    };
+    let fixed_now = parse_timestamp_or_date("2026-05-10T10:00:00Z").expect("valid timestamp");
+    let orch = Orchestrator::with_clock(
+        store,
+        cfg,
+        Arc::new(NoopQuotes),
+        Arc::new(move || fixed_now),
+    )
+    .expect("orchestrator")
+    .with_gmail_fetcher(Arc::new(StubGmailFetcher { messages }));
+
+    let gmail_audit_res = orch
+        .sync_gmail_services()
+        .await
+        .expect("sync_gmail_services");
+    assert_eq!(
+        gmail_audit_res.registered, 3,
+        "Gmail audit must register kabu.com, wowma.jp, and cr.mufg.jp"
+    );
+
+    let gmail_sync_res = orch.sync_gmail().await.expect("sync_gmail");
+    assert_eq!(
+        gmail_sync_res.failed, 0,
+        "sync_gmail must succeed with 0 failures"
+    );
+
+    let shoebox_res = orch.sync_shoebox().await.expect("sync_shoebox");
+    assert_eq!(
+        (shoebox_res.actions_succeeded, shoebox_res.actions_failed),
+        (2, 0),
+        "Shoebox sync must succeed for both account_opening documents"
+    );
+
+    let g = lock_state(&state);
+    let kabu = g
+        .services
+        .iter()
+        .find(|s| s.website_url.as_deref() == Some("https://kabu.com"))
+        .expect("kabu.com service registered from Gmail");
+    assert_eq!(
+        kabu.category, "securities",
+        "kabu.com must classify as securities"
+    );
+    assert!(
+        kabu.vault_links
+            .iter()
+            .any(|l| l.cipher_id == "c-kabu-cojp"),
+        "Gmail auto-registration must auto-confirm cross-domain s20.kabu.co.jp vault link"
+    );
+
+    let nicos = g
+        .services
+        .iter()
+        .find(|s| s.name == "三菱UFJニコス")
+        .expect("三菱UFJニコス service registered from Gmail");
+    assert_eq!(
+        nicos.category, "credit_card",
+        "三菱UFJニコス must classify as credit_card"
+    );
+    assert!(
+        nicos.vault_links.iter().any(|l| l.cipher_id == "c-dc-web"),
+        "Gmail auto-registration must auto-confirm cross-domain bkweb.dccard.co.jp vault link"
+    );
+
+    let sym = g
+        .services
+        .iter()
+        .find(|s| s.name == "シン・エナジー")
+        .expect("symenergy service registered from Shoebox");
+    assert_eq!(
+        sym.category, "utility",
+        "シン・エナジー must classify as utility"
+    );
+    assert!(
+        sym.vault_links.iter().any(|l| l.cipher_id == "c-sym-net"),
+        "Shoebox auto-registration without website_url must auto-confirm cross-domain symenergy.net vault link"
+    );
+
+    let wowma_svcs: Vec<&ServiceLedgerRecord> = g
+        .services
+        .iter()
+        .filter(|s| {
+            s.name.contains("au PAY") || s.website_url.as_deref() == Some("https://wowma.jp")
+        })
+        .collect();
+    assert!(
+        !wowma_svcs.is_empty() && wowma_svcs.iter().all(|s| s.category == "shopping"),
+        "Gmail and Shoebox au PAY マーケット registrations must classify as shopping, not payment: {wowma_svcs:?}"
     );
 }

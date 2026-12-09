@@ -142,7 +142,7 @@ impl HomeButlerMcp {
     }
 
     #[tool(
-        description = "Bulk-reclassify existing unclassified ('other') services in service-ledger and backfill unlinked major household/financial services from Vaultwarden sync cache. Supports dry_run=true for preview."
+        description = "Bulk-reclassify existing unclassified or prefix-misclassified services in service-ledger, confirm cross-domain Vaultwarden links for existing services, and backfill unlinked major household/financial services from Vaultwarden sync cache. Supports dry_run=true for preview."
     )]
     async fn services_organize(
         &self,

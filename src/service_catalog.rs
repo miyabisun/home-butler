@@ -1,7 +1,7 @@
 //! Pure service categorization, bulk reclassification planning, Vaultwarden major-service
 //! backfill selection, and `money-ledger` financial account candidate reconciliation.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, net::IpAddr};
 
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
@@ -209,6 +209,7 @@ const UNAMBIGUOUS_SECURITIES_DOMAINS: &[&str] = &[
     "line-sec.co.jp",
     "connect-sec.co.jp",
     "tsumiki-sec.com",
+    "himawari-group.co.jp",
 ];
 
 const UNAMBIGUOUS_CREDIT_CARD_DOMAINS: &[&str] = &[
@@ -337,6 +338,8 @@ const UNAMBIGUOUS_UTILITY_DOMAINS: &[&str] = &[
     "eneos.co.jp",
     "tabal.jp",
     "ruum.me",
+    "gaspal.ne.jp",
+    "gas-pal.com",
     "cded.jp",
     "lemon-gas.co.jp",
     "nichigas.co.jp",
@@ -456,11 +459,32 @@ const UNAMBIGUOUS_DEV_DOMAINS: &[&str] = &[
     "bitwarden.com",
     "qiita.com",
     "zenn.dev",
+    "dev.to",
+    "backblaze.com",
+    "unity3d.com",
+    "unity.com",
+    "warp.dev",
+    "raycast.com",
+    "alfredapp.com",
+    "autodesk.com",
+    "paiza.jp",
+    "dotinstall.com",
+    "newsapi.org",
+    "ifttt.com",
+    "toggl.com",
 ];
 
 const UNAMBIGUOUS_SHOPPING_DOMAINS: &[&str] = &[
+    "wowma.jp",
     "yodobashi.com",
     "biccamera.com",
+    "yamada-denkiweb.com",
+    "dospara.co.jp",
+    "tsukumo.co.jp",
+    "sofmap.com",
+    "e-earphone.jp",
+    "soundhouse.co.jp",
+    "irisplaza.co.jp",
     "mercari.com",
     "mercari.jp",
     "shopping.yahoo.co.jp",
@@ -485,9 +509,18 @@ const UNAMBIGUOUS_SHOPPING_DOMAINS: &[&str] = &[
     "booth.pm",
     "dlsite.com",
     "melonbooks.co.jp",
+    "fromagee.jp",
     "toranoana.jp",
     "animate-onlineshop.jp",
     "amiami.jp",
+    "amiami.com",
+    "goodsmile.com",
+    "hobbyjapan.co.jp",
+    "konamistyle.jp",
+    "vvstore.jp",
+    "treasure-f.com",
+    "geonet.jp",
+    "shop-pro.jp",
     "suruga-ya.jp",
     "mandarake.co.jp",
     "steampowered.com",
@@ -510,6 +543,7 @@ const UNAMBIGUOUS_SHOPPING_DOMAINS: &[&str] = &[
     "honto.jp",
     "kinokuniya.co.jp",
     "7net.omni7.jp",
+    "omni7.jp",
     "bambulab.com",
     "prusa3d.com",
     "digikey.com",
@@ -542,6 +576,7 @@ const UNAMBIGUOUS_WEB_DOMAINS: &[&str] = &[
     "reddit.com",
     "discord.com",
     "slack.com",
+    "chatwork.com",
     "line.me",
     "zoom.us",
     "telegram.org",
@@ -575,24 +610,36 @@ const UNAMBIGUOUS_WEB_DOMAINS: &[&str] = &[
     "skeb.jp",
     "booking.com",
     "expedia.co.jp",
+    "expedia.com",
     "agoda.com",
     "airbnb.com",
     "jalan.net",
     "travel.rakuten.co.jp",
     "ikyu.com",
+    "apahotel.com",
+    "toyoko-inn.com",
+    "airtrip.co.jp",
+    "jrtours.co.jp",
     "ana.co.jp",
     "jal.co.jp",
     "jreast.co.jp",
     "smart-ex.jp",
     "ekinet.com",
+    "eki-net.com",
+    "japantaxi.net",
+    "go.mo-t.com",
     "hotpepper.jp",
     "tabelog.com",
     "gurunavi.com",
+    "epark.jp",
     "recruit.co.jp",
+    "r-agent.com",
+    "job-draft.jp",
     "hapitas.jp",
     "moppy.jp",
     "pointi.jp",
     "ponta.jp",
+    "jrepoint.jp",
     "dpoint.docomo.ne.jp",
     "tsite.jp",
     "vpoint.jp",
@@ -601,6 +648,25 @@ const UNAMBIGUOUS_WEB_DOMAINS: &[&str] = &[
     "fastmail.com",
     "connpass.com",
     "peatix.com",
+    "japanpost.jp",
+    "usj.co.jp",
+    "109cinemas.net",
+    "clubdam.com",
+    "big-echo.jp",
+    "cotedazur.jp",
+    "dartslive.com",
+    "capcom.com",
+    "cygames.com",
+    "keepa.com",
+    "arc.net",
+    "disqus.com",
+    "pushbullet.com",
+    "moneyforward.com",
+    "tradingview.com",
+    "eufylife.com",
+    "qrio.me",
+    "thangs.com",
+    "cults3d.com",
 ];
 
 /// Conglomerate root domains that host multiple verticals; resolved after checking name keywords.
@@ -622,35 +688,67 @@ const CONGLOMERATE_FALLBACK_DOMAINS: &[(&str, ServiceCategory)] = &[
 ];
 
 /// Canonical Japanese/brand names for domains frequently seen in Gmail/Vaultwarden.
+/// Alias domains sharing a brand map to the same canonical name for cross-domain matching.
 const CANONICAL_DOMAIN_NAMES: &[(&str, &str)] = &[
     ("aeonbank.co.jp", "イオン銀行"),
     ("kabu.com", "三菱UFJ eスマート証券"),
     ("kabu.co.jp", "三菱UFJ eスマート証券"),
     ("marusan-sec.co.jp", "丸三証券"),
     ("03trade.com", "丸三証券"),
+    ("daiwa.jp", "大和証券"),
+    ("daiwa.co.jp", "大和証券"),
+    ("okasan.co.jp", "岡三証券"),
+    ("okasan-online.co.jp", "岡三証券"),
+    ("interactivebrokers.com", "Interactive Brokers"),
+    ("interactivebrokers.co.jp", "Interactive Brokers"),
+    ("himawari-group.co.jp", "ひまわり証券"),
+    ("tsumiki-sec.com", "tsumiki証券"),
     ("dccard.co.jp", "DCカード"),
     ("cr.mufg.jp", "三菱UFJニコス"),
+    ("mufgcard.com", "三菱UFJニコス"),
+    ("nicos.co.jp", "三菱UFJニコス"),
+    ("vpass.ne.jp", "三井住友カード"),
+    ("smbc-card.com", "三井住友カード"),
+    ("americanexpress.com", "アメリカン・エキスプレス"),
+    ("aexp.com", "アメリカン・エキスプレス"),
+    ("uc-card.co.jp", "UCカード"),
+    ("uccard.co.jp", "UCカード"),
+    ("pocketcard.co.jp", "ポケットカード"),
     ("symenergy.co.jp", "シン・エナジー"),
     ("symenergy.net", "シン・エナジー"),
     ("tabal.jp", "NTTファイナンス Tabal"),
     ("eneos-denki.jp", "ENEOSでんき"),
     ("ouchi-eneos.jp", "ENEOSでんき"),
     ("ruum.me", "ガスパル"),
+    ("gaspal.ne.jp", "ガスパル"),
+    ("gas-pal.com", "ガスパル"),
+    ("energia.co.jp", "中国電力"),
     ("smile-etc.jp", "ETCマイレージ"),
     ("etc-meisai.jp", "ETC利用照会サービス"),
     ("pitapa.com", "PiTaPa倶楽部"),
     ("pokepay.jp", "Pokepay"),
     ("bitcash.co.jp", "ビットキャッシュメンバーズ"),
+    ("paypay.ne.jp", "PayPay"),
+    ("paypay.jp", "PayPay"),
+    ("aupay.auone.jp", "au PAY"),
+    ("wallet.auone.jp", "au PAY"),
+    ("wowma.jp", "au PAY マーケット"),
     ("jp-bank.japanpost.jp", "ゆうちょ銀行"),
     ("sbishinseibank.co.jp", "SBI新生銀行"),
     ("shinseibank.com", "SBI新生銀行"),
+    ("paypay-bank.co.jp", "PayPay銀行"),
+    ("japannetbank.co.jp", "PayPay銀行"),
+    ("prestia.jp", "SMBC信託銀行"),
+    ("smbctb.co.jp", "SMBC信託銀行"),
     ("resonabank.co.jp", "りそな銀行"),
+    ("resona-gr.co.jp", "りそな銀行"),
     ("sevenbank.co.jp", "セブン銀行"),
     ("lawsonbank.jp", "ローソン銀行"),
     ("gmo-aozora.com", "GMOあおぞらネット銀行"),
     ("paypay-card.co.jp", "PayPayカード"),
     ("saisoncard.co.jp", "セゾンカード"),
     ("saisonid.com", "セゾンカード"),
+    ("a-q-f.com", "セゾンカード"),
     ("recruit-card.jp", "リクルートカード"),
     ("aeoncredit.co.jp", "イオンカード"),
     ("aeonsquare.net", "イオンスクエアメンバー"),
@@ -678,6 +776,30 @@ const CANONICAL_DOMAIN_NAMES: &[(&str, &str)] = &[
     ("ymobile.jp", "Y!mobile"),
     ("nhk.or.jp", "NHK"),
     ("nhk-cs.jp", "NHK"),
+    ("eki-net.com", "えきねっと"),
+    ("ekinet.com", "えきねっと"),
+    ("amiami.jp", "あみあみ"),
+    ("amiami.com", "あみあみ"),
+    ("expedia.co.jp", "Expedia"),
+    ("expedia.com", "Expedia"),
+    ("muji.com", "無印良品"),
+    ("muji.net", "無印良品"),
+    ("mercari.com", "メルカリ"),
+    ("mercari.jp", "メルカリ"),
+    ("nintendo.co.jp", "Nintendo"),
+    ("nintendo.com", "Nintendo"),
+    ("claude.ai", "Claude"),
+    ("anthropic.com", "Claude"),
+    ("sakura.ad.jp", "さくらインターネット"),
+    ("sakura.ne.jp", "さくらインターネット"),
+    ("tsite.jp", "Vポイント"),
+    ("vpoint.jp", "Vポイント"),
+    ("x.com", "X"),
+    ("twitter.com", "X"),
+    ("proton.me", "Proton"),
+    ("protonmail.com", "Proton"),
+    ("unity3d.com", "Unity Technologies"),
+    ("unity.com", "Unity Technologies"),
 ];
 
 /// Extracts a lowercased hostname without `www.` from either an `http(s)` URL or bare domain.
@@ -934,6 +1056,7 @@ const NAME_CREDIT_CARD_KEYWORDS: &[&str] = &[
     "イオンカード",
     "paypayカード",
     "au pay カード",
+    "au payカード",
     "ビューカード",
     "オリコ",
     "ジャックス",
@@ -961,6 +1084,24 @@ const NAME_INSURANCE_KEYWORDS: &[&str] = &[
     "アクサ",
     "チューリッヒ",
     "insurance",
+];
+
+/// Shopping qualifiers that prevent payment-brand prefixes (e.g. `au PAY マーケット`, `PayPayモール`)
+/// from being misclassified as `payment`.
+const NAME_NON_PAYMENT_SHOPPING_QUALIFIERS: &[&str] = &[
+    "マーケット",
+    "モール",
+    "フリマ",
+    "ふるさと納税",
+    "ショッピング",
+    "ストア",
+    "ショップ",
+    "通販",
+    "wowma",
+    "market",
+    "mall",
+    "shop",
+    "store",
 ];
 
 const NAME_PAYMENT_KEYWORDS: &[&str] = &[
@@ -1057,6 +1198,13 @@ const NAME_DEV_KEYWORDS: &[&str] = &[
 ];
 
 const NAME_SHOPPING_KEYWORDS: &[&str] = &[
+    "au pay マーケット",
+    "au payマーケット",
+    "wowma",
+    "paypayモール",
+    "paypayフリマ",
+    "dマーケット",
+    "dショッピング",
     "amazon",
     "アマゾン",
     "楽天市場",
@@ -1082,6 +1230,10 @@ const NAME_SHOPPING_KEYWORDS: &[&str] = &[
     "コストコ",
     "通販",
     "オンラインショップ",
+    "オンラインストア",
+    "ネットショップ",
+    "ウェブストア",
+    "onlineshop",
     "ネットスーパー",
 ];
 
@@ -1153,7 +1305,8 @@ fn classify_financial_or_public_by_name(norm: &str) -> Option<ServiceCategory> {
     if contains_any(norm, NAME_INSURANCE_KEYWORDS) {
         return Some(ServiceCategory::Insurance);
     }
-    if contains_any(norm, NAME_PAYMENT_KEYWORDS) {
+    let is_non_payment_shopping = contains_any(norm, NAME_NON_PAYMENT_SHOPPING_QUALIFIERS);
+    if !is_non_payment_shopping && contains_any(norm, NAME_PAYMENT_KEYWORDS) {
         return Some(ServiceCategory::Payment);
     }
     None
@@ -1258,8 +1411,27 @@ fn primary_service_url(svc: &ServiceLedgerRecord) -> Option<&str> {
     })
 }
 
-/// Plans idempotent category updates for existing `service-ledger` records currently classified as `other`.
-/// Already-classified records (`category != "other"`) are never overwritten.
+fn is_known_prefix_misclassification(
+    current: ServiceCategory,
+    inferred: ServiceCategory,
+    name: &str,
+) -> bool {
+    if current != ServiceCategory::Payment
+        || !matches!(
+            inferred,
+            ServiceCategory::Shopping | ServiceCategory::CreditCard
+        )
+    {
+        return false;
+    }
+    let norm = normalize_ascii_folding(name.trim());
+    contains_any(&norm, NAME_PAYMENT_KEYWORDS)
+}
+
+/// Plans idempotent category updates for existing `service-ledger` records currently classified as
+/// `other`, plus deterministic corrections for known payment-brand prefix misclassifications
+/// (e.g. `au PAY マーケット` previously classified as `payment` instead of `shopping`).
+/// Arbitrary manual classifications are never overwritten.
 #[must_use]
 pub fn plan_service_reclassifications(
     services: &[ServiceLedgerRecord],
@@ -1267,12 +1439,11 @@ pub fn plan_service_reclassifications(
     let mut plans = Vec::new();
     for svc in services {
         let current = ServiceCategory::parse(&svc.category).unwrap_or(ServiceCategory::Other);
-        if current != ServiceCategory::Other {
-            continue;
-        }
         let fallback_url = primary_service_url(svc);
         let inferred = infer_service_category(&svc.name, fallback_url, None, None);
-        if inferred != ServiceCategory::Other {
+        let should_update = current == ServiceCategory::Other
+            || is_known_prefix_misclassification(current, inferred, &svc.name);
+        if should_update && inferred != ServiceCategory::Other && inferred != current {
             plans.push(ServiceReclassifyPlan {
                 service_id: svc.id,
                 service_name: svc.name.clone(),
@@ -1284,7 +1455,17 @@ pub fn plan_service_reclassifications(
     plans
 }
 
-// ---- Vaultwarden unlinked major service backfill planning ----
+// ---- Vaultwarden linking & unlinked major service backfill planning ----
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VaultLinkPlan {
+    pub service_id: i64,
+    pub service_name: String,
+    pub cipher_id: String,
+    pub vault_item_name: String,
+    pub matched_host: Option<String>,
+    pub match_reason: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VaultBackfillPlan {
@@ -1295,50 +1476,509 @@ pub struct VaultBackfillPlan {
     pub source: String,
 }
 
-fn is_private_or_internal_host(host: &str) -> bool {
-    if host == "localhost"
-        || has_domain_tld(host, "local")
-        || has_domain_tld(host, "lan")
-        || has_domain_tld(host, "internal")
-        || host.ends_with(".home.arpa")
-        || host.ends_with(".ts.net")
-        || host.starts_with("127.")
-        || host.starts_with("10.")
-        || host.starts_with("192.168.")
-        || host.starts_with("169.254.")
-    {
-        return true;
+fn is_non_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                // RFC 6598 CGNAT / Tailscale 100.64.0.0/10
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // Unique local fc00::/7
+                || (segs[0] & 0xfe00) == 0xfc00
+                // Link-local fe80::/10
+                || (segs[0] & 0xffc0) == 0xfe80
+        }
     }
-    if let Some(rest) = host.strip_prefix("172.")
-        && let Some((second, _)) = rest.split_once('.')
-        && let Ok(octet) = second.parse::<u8>()
-        && (16..=31).contains(&octet)
-    {
-        return true;
-    }
-    false
 }
 
-fn vault_item_matches_existing(
-    existing: &[ServiceLedgerRecord],
-    clean_name: &str,
-    canonical_name: Option<&str>,
-    root_domain: Option<&str>,
-    website_url: Option<&str>,
-    category: ServiceCategory,
-) -> bool {
-    let target_name_lower = clean_name.trim().to_lowercase();
-    let target_canonical_lower = canonical_name.map(|n| n.trim().to_lowercase());
-    let target_canonical_norm = canonical_name.map(normalize_entity_key);
-    let target_norm = normalize_entity_key(clean_name);
-    let target_inst_key = canonical_institution_key(clean_name, website_url, category);
+fn parse_ip_literal(raw: &str) -> Option<IpAddr> {
+    let stripped = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    stripped.parse::<IpAddr>().ok()
+}
 
-    for svc in existing {
-        let existing_lower = svc.name.trim().to_lowercase();
-        if existing_lower == target_name_lower {
+/// Returns true when `host` is a loopback, RFC 1918/6598 private IP, link-local,
+/// IPv6 ULA/link-local, localhost, or LAN/Tailnet internal domain.
+#[must_use]
+pub fn is_private_or_internal_host(host: &str) -> bool {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    if lower == "localhost"
+        || has_domain_tld(&lower, "localhost")
+        || has_domain_tld(&lower, "local")
+        || has_domain_tld(&lower, "localdomain")
+        || has_domain_tld(&lower, "lan")
+        || has_domain_tld(&lower, "internal")
+        || has_domain_tld(&lower, "home")
+        || lower.ends_with(".home.arpa")
+        || lower.ends_with(".ts.net")
+    {
+        return true;
+    }
+    parse_ip_literal(&lower).is_some_and(is_non_public_ip)
+}
+
+const VAULT_ENV_PREFIXES: &[&str] = &[
+    "aws_", "gcp_", "azure_", "ssh_", "gpg_", "db_", "pg_", "redis_", "smtp_", "imap_", "oauth_",
+    "jwt_",
+];
+
+const VAULT_ENV_SUFFIXES: &[&str] = &[
+    "_token",
+    "_key",
+    "_secret",
+    "_password",
+    "_passwd",
+    "_pwd",
+    "_pat",
+    "_apikey",
+    "_apitoken",
+    "_credential",
+    "_credentials",
+    "_webhook",
+    "_dsn",
+    "_env",
+    "-token",
+    "-api-key",
+    "-secret-key",
+    "-access-key",
+    "-webhook-secret",
+];
+
+const VAULT_NON_SERVICE_PHRASES: &[&str] = &[
+    "api key",
+    "apikey",
+    "api token",
+    "apitoken",
+    "access token",
+    "access key",
+    "secret key",
+    "client secret",
+    "webhook secret",
+    "app secret",
+    "private key",
+    "public key",
+    "ssh key",
+    "gpg key",
+    "signing key",
+    "recovery key",
+    "recovery code",
+    "backup code",
+    ".env",
+    "dotenv",
+    "env var",
+    "local dev",
+    "dev env",
+    "staging env",
+    "local server",
+    "apiキー",
+    "apiトークン",
+    "アクセストークン",
+    "シークレットキー",
+    "秘密鍵",
+    "ssh鍵",
+    "リカバリーコード",
+    "バックアップコード",
+    "環境変数",
+    "ローカル環境",
+];
+
+fn is_screaming_snake_env_token(token: &str) -> bool {
+    if !token.contains('_') || token.len() < 3 {
+        return false;
+    }
+    let has_upper = token.bytes().any(|b| b.is_ascii_uppercase());
+    has_upper
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn token_is_private_host_or_ip(token: &str) -> bool {
+    let trimmed = token.trim_matches(|c: char| {
+        matches!(
+            c,
+            '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | '"' | '\''
+        )
+    });
+    if trimmed.is_empty() {
+        return false;
+    }
+    if parse_ip_literal(trimmed).is_some() {
+        return true;
+    }
+    let without_port = trimmed
+        .rsplit_once(':')
+        .filter(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(trimmed, |(host, _)| host);
+    if parse_ip_literal(without_port).is_some() {
+        return true;
+    }
+    let lower = without_port.to_ascii_lowercase();
+    if lower == "localhost" {
+        return true;
+    }
+    extract_host(trimmed).is_some_and(|h| is_private_or_internal_host(&h))
+}
+
+/// Returns true when a Vaultwarden item name represents an API token, secret key,
+/// environment variable, private IP, or local/internal environment rather than a service.
+#[must_use]
+pub fn is_non_service_vault_item_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    for raw_token in trimmed.split(|c: char| c.is_whitespace() || matches!(c, '/' | '(' | ')')) {
+        let tok = raw_token.trim_matches(|c: char| matches!(c, ',' | ';' | '"' | '\''));
+        if tok.is_empty() {
+            continue;
+        }
+        if is_screaming_snake_env_token(tok) || token_is_private_host_or_ip(tok) {
             return true;
         }
-        if target_canonical_lower
+        let lower = tok.to_ascii_lowercase();
+        if VAULT_ENV_PREFIXES.iter().any(|p| lower.starts_with(p))
+            || VAULT_ENV_SUFFIXES.iter().any(|s| lower.ends_with(s))
+        {
+            return true;
+        }
+    }
+    let norm = normalize_ascii_folding(trimmed);
+    contains_any(&norm, VAULT_NON_SERVICE_PHRASES) || contains_ascii_word(&norm, "token")
+}
+
+fn extract_raw_uri_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let authority = if let Some((_, rest)) = trimmed.split_once("://") {
+        rest.split(['/', '?', '#']).next().unwrap_or_default()
+    } else {
+        trimmed.split(['/', '?', '#']).next().unwrap_or_default()
+    };
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let host_part = if authority.starts_with('[') {
+        authority
+            .find(']')
+            .map_or(authority, |end| &authority[..=end])
+    } else if authority.matches(':').count() == 1 {
+        authority.split(':').next().unwrap_or_default()
+    } else {
+        authority
+    };
+    let lower = host_part.trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty() { None } else { Some(lower) }
+}
+
+fn is_mobile_app_uri(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("androidapp://") || lower.starts_with("iosapp://")
+}
+
+struct VaultItemCandidate {
+    cipher_id: String,
+    clean_name: String,
+    public_origin: Option<String>,
+    host: Option<String>,
+    root_domain: Option<String>,
+    canonical_name: Option<String>,
+    category: ServiceCategory,
+}
+
+fn inspect_vault_item(
+    item: &ServiceLedgerVaultItem,
+    linked_ciphers: &HashSet<&str>,
+) -> Option<VaultItemCandidate> {
+    if linked_ciphers.contains(item.cipher_id.as_str()) {
+        return None;
+    }
+    let clean_name = sanitize_service_name(&item.name)?;
+    if is_non_service_vault_item_name(&clean_name) {
+        return None;
+    }
+
+    let mut saw_any_http_uri = false;
+    let mut public_origin: Option<String> = None;
+    for raw_uri in &item.uris {
+        let trimmed = raw_uri.trim();
+        if trimmed.is_empty() || is_mobile_app_uri(trimmed) {
+            continue;
+        }
+        if let Some(raw_host) = extract_raw_uri_host(trimmed)
+            && (is_private_or_internal_host(&raw_host) || parse_ip_literal(&raw_host).is_some())
+        {
+            return None;
+        }
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            saw_any_http_uri = true;
+            if public_origin.is_none()
+                && let Some(origin) = normalize_service_origin(trimmed)
+                && let Some(host) = extract_host(&origin)
+                && !is_private_or_internal_host(&host)
+                && parse_ip_literal(&host).is_none()
+            {
+                public_origin = Some(origin);
+            }
+        } else if !trimmed.contains("://")
+            && public_origin.is_none()
+            && let Some(host) = extract_host(trimmed)
+            && !is_private_or_internal_host(&host)
+            && parse_ip_literal(&host).is_none()
+        {
+            public_origin = normalize_service_origin(&format!("https://{host}"));
+        }
+    }
+    if saw_any_http_uri && public_origin.is_none() {
+        return None;
+    }
+
+    let host = public_origin.as_deref().and_then(extract_host);
+    let root_domain = host.as_deref().and_then(extract_root_domain);
+    if let (Some(h), Some(rd)) = (host.as_deref(), root_domain.as_deref())
+        && is_excluded_domain(h, rd)
+    {
+        return None;
+    }
+
+    let canonical_name = host.as_deref().and_then(|h| {
+        canonical_name_for_domain(h)
+            .map(str::to_owned)
+            .or_else(|| crate::email_classifier::infer_known_domain_service_name(h, &clean_name))
+    });
+    let category =
+        infer_service_category(&clean_name, public_origin.as_deref(), host.as_deref(), None);
+
+    Some(VaultItemCandidate {
+        cipher_id: item.cipher_id.clone(),
+        clean_name,
+        public_origin,
+        host,
+        root_domain,
+        canonical_name,
+        category,
+    })
+}
+
+fn is_conglomerate_root(root_domain: &str) -> bool {
+    CONGLOMERATE_FALLBACK_DOMAINS
+        .iter()
+        .any(|(d, _)| *d == root_domain)
+        || root_domain == "auone.jp"
+}
+
+fn effective_service_category(svc: &ServiceLedgerRecord) -> ServiceCategory {
+    let parsed = ServiceCategory::parse(&svc.category).unwrap_or(ServiceCategory::Other);
+    let url = primary_service_url(svc);
+    let inferred = infer_service_category(&svc.name, url, None, None);
+    if parsed == ServiceCategory::Other
+        || is_known_prefix_misclassification(parsed, inferred, &svc.name)
+    {
+        inferred
+    } else {
+        parsed
+    }
+}
+
+fn categories_compatible(a: ServiceCategory, b: ServiceCategory) -> bool {
+    a == b || a == ServiceCategory::Other || b == ServiceCategory::Other
+}
+
+fn collect_service_hosts(svc: &ServiceLedgerRecord) -> Vec<String> {
+    let mut hosts = Vec::new();
+    if let Some(h) = svc.website_url.as_deref().and_then(extract_host) {
+        hosts.push(h);
+    }
+    for link in &svc.vault_links {
+        for uri in &link.uris {
+            if let Some(h) = extract_host(uri)
+                && !hosts.contains(&h)
+            {
+                hosts.push(h);
+            }
+        }
+    }
+    hosts
+}
+
+fn is_generic_vault_name(norm: &str) -> bool {
+    matches!(
+        norm,
+        "login" | "signin" | "mypage" | "portal" | "account" | "member" | "members" | "web" | "top"
+    )
+}
+
+fn service_matches_institution_key(
+    svc: &ServiceLedgerRecord,
+    svc_hosts: &[String],
+    key: &'static str,
+    kind: ServiceCategory,
+) -> bool {
+    if canonical_institution_key(&svc.name, primary_service_url(svc), kind) == Some(key) {
+        return true;
+    }
+    svc_hosts
+        .iter()
+        .any(|h| canonical_institution_key(&svc.name, Some(h.as_str()), kind) == Some(key))
+}
+
+fn service_matches_canonical_alias(
+    svc: &ServiceLedgerRecord,
+    svc_hosts: &[String],
+    cand_canonical_lower: &str,
+    cand_canonical_norm: &str,
+) -> bool {
+    if svc_hosts.iter().any(|h| {
+        canonical_name_for_domain(h)
+            .map(|c| c.trim().to_lowercase())
+            .is_some_and(|c| c == cand_canonical_lower)
+    }) {
+        return true;
+    }
+    if cand_canonical_norm.is_empty() {
+        return false;
+    }
+    let existing_norm = normalize_entity_key(&svc.name);
+    if existing_norm == cand_canonical_norm {
+        return true;
+    }
+    svc.name
+        .split('/')
+        .any(|part| normalize_entity_key(part) == cand_canonical_norm)
+}
+
+fn score_existing_service_match(
+    svc: &ServiceLedgerRecord,
+    cand: &VaultItemCandidate,
+) -> Option<(u8, &'static str)> {
+    let svc_cat = effective_service_category(svc);
+    if !categories_compatible(cand.category, svc_cat) {
+        return None;
+    }
+
+    let svc_hosts = collect_service_hosts(svc);
+    let svc_roots: Vec<String> = svc_hosts
+        .iter()
+        .filter_map(|h| extract_root_domain(h))
+        .collect();
+
+    // If both sides resolve to distinct known financial institutions, never match them
+    // even when they share a parent root domain (e.g. bk.mufg.jp vs tr.mufg.jp).
+    let key_cat = if cand.category == ServiceCategory::Other {
+        svc_cat
+    } else {
+        cand.category
+    };
+    let cand_inst_key =
+        canonical_institution_key(&cand.clean_name, cand.public_origin.as_deref(), key_cat);
+    let svc_inst_key = canonical_institution_key(&svc.name, primary_service_url(svc), key_cat)
+        .or_else(|| {
+            svc_hosts
+                .iter()
+                .find_map(|h| canonical_institution_key(&svc.name, Some(h.as_str()), key_cat))
+        });
+    if let (Some(ck), Some(sk)) = (cand_inst_key, svc_inst_key)
+        && ck != sk
+    {
+        return None;
+    }
+
+    // Tier 1: Exact root domain match (guarded for conglomerates via category compatibility).
+    if let Some(ref rd) = cand.root_domain
+        && svc_roots.iter().any(|er| er == rd)
+    {
+        let same_conglomerate_ok = !is_conglomerate_root(rd)
+            || (cand.category != ServiceCategory::Other && cand.category == svc_cat);
+        if same_conglomerate_ok {
+            return Some((1, "root_domain"));
+        }
+    }
+
+    // Tier 2: Cross-domain financial institution alias (e.g. kabu.co.jp <-> kabu.com, dccard.co.jp <-> cr.mufg.jp).
+    if let Some(tk) = cand_inst_key
+        && service_matches_institution_key(svc, &svc_hosts, tk, key_cat)
+    {
+        return Some((2, "institution_alias"));
+    }
+
+    // Tier 3: Cross-domain canonical brand alias (e.g. symenergy.net <-> symenergy.co.jp).
+    if let Some(ref canon) = cand.canonical_name {
+        let canon_lower = canon.trim().to_lowercase();
+        let canon_norm = normalize_entity_key(canon);
+        if service_matches_canonical_alias(svc, &svc_hosts, &canon_lower, &canon_norm) {
+            return Some((3, "canonical_domain_alias"));
+        }
+    }
+
+    // Tier 4: Exact normalized name match when domains do not conflict as unrelated public sites.
+    let target_norm = normalize_entity_key(&cand.clean_name);
+    let existing_norm = normalize_entity_key(&svc.name);
+    let has_conflicting_domains = cand.root_domain.is_some()
+        && !svc_roots.is_empty()
+        && cand
+            .root_domain
+            .as_ref()
+            .is_none_or(|rd| !svc_roots.iter().any(|er| er == rd));
+    if !has_conflicting_domains
+        && !target_norm.is_empty()
+        && !is_generic_vault_name(&target_norm)
+        && (existing_norm == target_norm
+            || svc
+                .name
+                .split('/')
+                .any(|part| normalize_entity_key(part) == target_norm))
+    {
+        return Some((4, "normalized_name"));
+    }
+
+    None
+}
+
+fn find_matching_existing_service<'a>(
+    existing: &'a [ServiceLedgerRecord],
+    cand: &VaultItemCandidate,
+) -> Option<(&'a ServiceLedgerRecord, &'static str)> {
+    existing
+        .iter()
+        .filter_map(|svc| {
+            score_existing_service_match(svc, cand).map(|(tier, reason)| (tier, svc, reason))
+        })
+        .min_by_key(|(tier, svc, _)| (*tier, svc.id))
+        .map(|(_, svc, reason)| (svc, reason))
+}
+
+fn vault_item_collides_with_existing_name(
+    existing: &[ServiceLedgerRecord],
+    cand: &VaultItemCandidate,
+) -> bool {
+    let target_lower = cand.clean_name.trim().to_lowercase();
+    let target_norm = normalize_entity_key(&cand.clean_name);
+    let canonical_lower = cand
+        .canonical_name
+        .as_deref()
+        .map(|n| n.trim().to_lowercase());
+    let canonical_norm = cand.canonical_name.as_deref().map(normalize_entity_key);
+
+    existing.iter().any(|svc| {
+        let existing_lower = svc.name.trim().to_lowercase();
+        if existing_lower == target_lower {
+            return true;
+        }
+        if canonical_lower
             .as_deref()
             .is_some_and(|c| existing_lower == c)
         {
@@ -1348,38 +1988,50 @@ fn vault_item_matches_existing(
         if !target_norm.is_empty() && existing_norm == target_norm {
             return true;
         }
-        if let Some(ref tcn) = target_canonical_norm
-            && !tcn.is_empty()
-            && existing_norm == *tcn
-        {
-            return true;
+        canonical_norm
+            .as_deref()
+            .is_some_and(|cn| !cn.is_empty() && existing_norm == cn)
+    })
+}
+
+/// Plans idempotent `confirm_vault_link` updates for unlinked Vaultwarden items that match an
+/// existing `service-ledger` record via root domain, cross-domain financial institution alias,
+/// canonical domain alias, or non-conflicting normalized name.
+#[must_use]
+pub fn plan_existing_service_vault_links(
+    existing_services: &[ServiceLedgerRecord],
+    vault_items: &[ServiceLedgerVaultItem],
+) -> Vec<VaultLinkPlan> {
+    let linked_ciphers: HashSet<&str> = existing_services
+        .iter()
+        .flat_map(|svc| svc.vault_links.iter().map(|link| link.cipher_id.as_str()))
+        .collect();
+
+    let mut seen_ciphers: HashSet<&str> = HashSet::new();
+    let mut plans = Vec::new();
+
+    for item in vault_items {
+        if !seen_ciphers.insert(item.cipher_id.as_str()) {
+            continue;
         }
-        let existing_url = primary_service_url(svc);
-        let existing_host = existing_url.and_then(extract_host);
-        if let (Some(rd), Some(existing_rd)) = (
-            root_domain,
-            existing_host.as_deref().and_then(extract_root_domain),
-        ) && rd == existing_rd
-        {
-            return true;
-        }
-        if let (Some(tc), Some(ec)) = (
-            target_canonical_lower.as_deref(),
-            existing_host
-                .as_deref()
-                .and_then(canonical_name_for_domain)
-                .map(|n| n.trim().to_lowercase()),
-        ) && tc == ec
-        {
-            return true;
-        }
-        if let Some(tk) = target_inst_key
-            && canonical_institution_key(&svc.name, existing_url, category) == Some(tk)
-        {
-            return true;
-        }
+        let Some(cand) = inspect_vault_item(item, &linked_ciphers) else {
+            continue;
+        };
+        let Some((matched_svc, reason)) = find_matching_existing_service(existing_services, &cand)
+        else {
+            continue;
+        };
+        plans.push(VaultLinkPlan {
+            service_id: matched_svc.id,
+            service_name: matched_svc.name.clone(),
+            cipher_id: cand.cipher_id,
+            vault_item_name: cand.clean_name,
+            matched_host: cand.host,
+            match_reason: reason.to_owned(),
+        });
     }
-    false
+
+    plans
 }
 
 /// Only high-value contracted household categories (finance, payment/ETC, insurance,
@@ -1457,7 +2109,7 @@ impl PlannedVaultDedup {
 
 /// Selects unlinked major services from `service-ledger`'s Vaultwarden sync cache for safe,
 /// idempotent backfill registration. Skips already-linked ciphers, existing services, private/LAN
-/// hosts, personal email relays, and unknown/non-major logins.
+/// hosts, API tokens/local env items, personal email relays, and unknown/non-major logins.
 #[must_use]
 pub fn plan_vault_major_service_backfills(
     existing_services: &[ServiceLedgerRecord],
@@ -1472,84 +2124,45 @@ pub fn plan_vault_major_service_backfills(
     let mut plans = Vec::new();
 
     for item in vault_items {
-        if linked_ciphers.contains(item.cipher_id.as_str()) {
-            continue;
-        }
-        let Some(clean_name) = sanitize_service_name(&item.name) else {
+        let Some(cand) = inspect_vault_item(item, &linked_ciphers) else {
             continue;
         };
-
-        // Pick first valid public http(s) origin. If the item only has private/LAN URLs, skip it.
-        let mut saw_any_http_uri = false;
-        let mut public_origin: Option<String> = None;
-        for raw_uri in &item.uris {
-            let trimmed = raw_uri.trim();
-            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-                saw_any_http_uri = true;
-            }
-            if let Some(origin) = normalize_service_origin(trimmed)
-                && let Some(host) = extract_host(&origin)
-                && !is_private_or_internal_host(&host)
-            {
-                public_origin = Some(origin);
-                break;
-            }
-        }
-        if saw_any_http_uri && public_origin.is_none() {
+        if !is_major_vault_service(cand.category) {
             continue;
         }
-
-        let host = public_origin.as_deref().and_then(extract_host);
-        let root_domain = host.as_deref().and_then(extract_root_domain);
-        if let (Some(h), Some(rd)) = (host.as_deref(), root_domain.as_deref())
-            && is_excluded_domain(h, rd)
+        if find_matching_existing_service(existing_services, &cand).is_some()
+            || vault_item_collides_with_existing_name(existing_services, &cand)
         {
             continue;
         }
 
-        let canonical_name = host.as_deref().and_then(|h| {
-            canonical_name_for_domain(h).map(str::to_owned).or_else(|| {
-                crate::email_classifier::infer_known_domain_service_name(h, &clean_name)
-            })
-        });
-
-        let category =
-            infer_service_category(&clean_name, public_origin.as_deref(), host.as_deref(), None);
-        if !is_major_vault_service(category) {
-            continue;
-        }
-
-        if vault_item_matches_existing(
-            existing_services,
-            &clean_name,
-            canonical_name.as_deref(),
-            root_domain.as_deref(),
-            public_origin.as_deref(),
-            category,
-        ) {
-            continue;
-        }
-
-        let inst_key = canonical_institution_key(&clean_name, public_origin.as_deref(), category);
-        let canonical_key = canonical_name
+        let inst_key = canonical_institution_key(
+            &cand.clean_name,
+            cand.public_origin.as_deref(),
+            cand.category,
+        );
+        let canonical_key = cand
+            .canonical_name
             .as_deref()
             .map(normalize_entity_key)
             .filter(|k| !k.is_empty());
 
-        let final_name = match canonical_name {
-            Some(canon) if should_prefer_canonical_name(&clean_name, host.as_deref()) => canon,
-            _ => clean_name,
+        let final_name = match cand.canonical_name {
+            Some(canon) if should_prefer_canonical_name(&cand.clean_name, cand.host.as_deref()) => {
+                canon
+            }
+            _ => cand.clean_name,
         };
         let norm_final_name = normalize_entity_key(&final_name);
-        if !dedup.try_claim(root_domain, norm_final_name, canonical_key, inst_key) {
+        if !dedup.try_claim(cand.root_domain, norm_final_name, canonical_key, inst_key) {
             continue;
         }
 
         plans.push(VaultBackfillPlan {
-            cipher_id: item.cipher_id.clone(),
+            cipher_id: cand.cipher_id,
             service_name: final_name,
-            website_url: public_origin,
-            category,
+            website_url: cand.public_origin,
+            category: cand.category,
             source: "Vaultwarden".to_owned(),
         });
     }
@@ -1717,6 +2330,8 @@ const SECURITIES_INSTITUTION_RULES: &[InstitutionRule] = &[
     ),
     ("paypay_sec", &["paypay-sec.co.jp"], &["paypay証券"]),
     ("moomoo_sec", &["moomoo.com"], &["moomoo証券", "moomoo"]),
+    ("himawari_sec", &["himawari-group.co.jp"], &["ひまわり証券"]),
+    ("tsumiki_sec", &["tsumiki-sec.com"], &["tsumiki証券"]),
 ];
 
 const CARD_INSTITUTION_RULES: &[InstitutionRule] = &[
@@ -1769,6 +2384,8 @@ const CARD_INSTITUTION_RULES: &[InstitutionRule] = &[
     ("aupay_card", &["kddi-fs.com"], &["aupayカード"]),
     ("diners_card", &["diners.co.jp"], &["ダイナース"]),
     ("recruit_card", &["recruit-card.jp"], &["リクルートカード"]),
+    ("pocket_card", &["pocketcard.co.jp"], &["ポケットカード"]),
+    ("uc_card", &["uc-card.co.jp", "uccard.co.jp"], &["ucカード"]),
 ];
 
 /// Maps known Japanese/global financial institutions to a canonical key scoped by account kind.
@@ -2630,6 +3247,357 @@ mod tests {
         assert_eq!(
             plans[0].website_url.as_deref(),
             Some("https://www.tabal.jp")
+        );
+    }
+
+    #[test]
+    fn resolves_payment_brand_prefix_collisions_as_shopping_or_credit_card() {
+        let cases: &[CategoryCase] = &[
+            (
+                "au PAY マーケット (旧Wowma!)",
+                Some("https://wowma.jp"),
+                None,
+                None,
+                ServiceCategory::Shopping,
+            ),
+            (
+                "au PAY マーケット (旧Wowma!)",
+                None,
+                None,
+                None,
+                ServiceCategory::Shopping,
+            ),
+            (
+                "au PAY マーケット",
+                Some("https://auone.jp"),
+                None,
+                None,
+                ServiceCategory::Shopping,
+            ),
+            (
+                "au PAY ふるさと納税",
+                None,
+                None,
+                None,
+                ServiceCategory::Shopping,
+            ),
+            ("PayPayモール", None, None, None, ServiceCategory::Shopping),
+            ("PayPayフリマ", None, None, None, ServiceCategory::Shopping),
+            (
+                "au PAY",
+                Some("https://auone.jp"),
+                None,
+                None,
+                ServiceCategory::Payment,
+            ),
+            (
+                "au PAYカード",
+                Some("https://kddi-fs.com"),
+                None,
+                None,
+                ServiceCategory::CreditCard,
+            ),
+            (
+                "au PAYカード 会員ページ",
+                None,
+                None,
+                None,
+                ServiceCategory::CreditCard,
+            ),
+        ];
+        assert_category_cases(cases);
+    }
+
+    #[test]
+    fn reclassifies_known_payment_prefix_misclassification_without_overwriting_manual_choices() {
+        let services = vec![
+            mk_service(
+                104,
+                "au PAY マーケット (旧Wowma!)",
+                Some("https://wowma.jp"),
+                "payment",
+            ),
+            mk_service(105, "PayPayフリマ", None, "payment"),
+            mk_service(136, "au PAY", Some("https://auone.jp"), "payment"),
+            mk_service(5, "手動分類済み", Some("https://github.com"), "web"),
+            mk_service(
+                6,
+                "au PAY マーケット (手動分類)",
+                Some("https://wowma.jp"),
+                "web",
+            ),
+        ];
+
+        let plans = plan_service_reclassifications(&services);
+        let mapped: Vec<(i64, ServiceCategory)> = plans
+            .iter()
+            .map(|p| (p.service_id, p.to_category))
+            .collect();
+        assert_eq!(
+            mapped,
+            vec![
+                (104, ServiceCategory::Shopping),
+                (105, ServiceCategory::Shopping),
+            ],
+            "known payment-prefix shopping misclassifications must be fixed without overwriting unrelated manual categories"
+        );
+    }
+
+    #[test]
+    fn infers_expanded_real_world_shopping_dev_and_web_catalog_entries() {
+        let cases: &[CategoryCase] = &[
+            (
+                "あみあみ",
+                Some("https://amiami.com"),
+                None,
+                None,
+                ServiceCategory::Shopping,
+            ),
+            (
+                "ドスパラ",
+                Some("https://dospara.co.jp"),
+                None,
+                None,
+                ServiceCategory::Shopping,
+            ),
+            (
+                "ヤマダウェブコム",
+                Some("https://yamada-denkiweb.com"),
+                None,
+                None,
+                ServiceCategory::Shopping,
+            ),
+            (
+                "日清食品グループ オンラインストア",
+                Some("https://nissin.com"),
+                None,
+                None,
+                ServiceCategory::Shopping,
+            ),
+            (
+                "DEV Community",
+                Some("https://dev.to"),
+                None,
+                None,
+                ServiceCategory::Dev,
+            ),
+            (
+                "Backblaze",
+                Some("https://backblaze.com"),
+                None,
+                None,
+                ServiceCategory::Dev,
+            ),
+            (
+                "Expedia.co.jp",
+                Some("https://expedia.com"),
+                None,
+                None,
+                ServiceCategory::Web,
+            ),
+            (
+                "JRE POINT",
+                Some("https://jrepoint.jp"),
+                None,
+                None,
+                ServiceCategory::Web,
+            ),
+            (
+                "えきねっと",
+                Some("https://eki-net.com"),
+                None,
+                None,
+                ServiceCategory::Web,
+            ),
+            (
+                "日本郵便",
+                Some("https://japanpost.jp"),
+                None,
+                None,
+                ServiceCategory::Web,
+            ),
+            (
+                "Money Forward",
+                Some("https://moneyforward.com"),
+                None,
+                None,
+                ServiceCategory::Web,
+            ),
+        ];
+        assert_category_cases(cases);
+    }
+
+    #[test]
+    fn plans_cross_domain_vault_links_for_existing_services_without_duplicates_or_cross_vertical_leaks()
+     {
+        let existing = vec![
+            mk_service(
+                32,
+                "三菱UFJ eスマート証券",
+                Some("https://kabu.com"),
+                "securities",
+            ),
+            mk_service(
+                35,
+                "三菱UFJニコス",
+                Some("https://cr.mufg.jp"),
+                "credit_card",
+            ),
+            mk_service(
+                23,
+                "セゾンカード",
+                Some("https://saisoncard.co.jp"),
+                "credit_card",
+            ),
+            mk_service(
+                177,
+                "シン・エナジー",
+                Some("https://symenergy.co.jp"),
+                "utility",
+            ),
+            mk_service(50, "丸三証券", None, "securities"),
+            mk_service(8, "Amazon", Some("https://amazon.com"), "shopping"),
+            mk_service(28, "楽天銀行", Some("https://rakuten-bank.co.jp"), "bank"),
+            mk_service(31, "三菱UFJ銀行", Some("https://bk.mufg.jp"), "bank"),
+        ];
+
+        let vault_items = vec![
+            mk_vault_item(
+                "c-kabu-cojp",
+                "s20.kabu.co.jp",
+                "https://s20.kabu.co.jp/members/",
+            ),
+            mk_vault_item(
+                "c-dc-web",
+                "DC Webサービス",
+                "https://bkweb.dccard.co.jp/login",
+            ),
+            mk_vault_item("c-saison-id", "Saison ID", "https://www.saisonid.com/"),
+            mk_vault_item(
+                "c-sym-net",
+                "シン・エナジー マイページ",
+                "https://www.symenergy.net/login",
+            ),
+            mk_vault_item(
+                "c-marusan-03",
+                "マルサントレード",
+                "https://www.03trade.com/",
+            ),
+            // Must NOT link across conglomerate verticals or distinct MUFG group institutions.
+            mk_vault_item(
+                "c-aws-console",
+                "AWS Console",
+                "https://console.aws.amazon.com/",
+            ),
+            mk_vault_item(
+                "c-rakuten-card",
+                "楽天カード",
+                "https://www.rakuten-card.co.jp/",
+            ),
+            mk_vault_item(
+                "c-mufg-trust",
+                "三菱UFJ信託銀行",
+                "https://tr.mufg.jp/login",
+            ),
+        ];
+
+        let links = plan_existing_service_vault_links(&existing, &vault_items);
+        let pairs: Vec<(i64, &str)> = links
+            .iter()
+            .map(|p| (p.service_id, p.cipher_id.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                (32, "c-kabu-cojp"),
+                (35, "c-dc-web"),
+                (23, "c-saison-id"),
+                (177, "c-sym-net"),
+                (50, "c-marusan-03"),
+            ],
+            "cross-domain aliases must link to existing service IDs without cross-vertical or distinct-institution false links"
+        );
+
+        let backfills = plan_vault_major_service_backfills(&existing, &vault_items);
+        let backfill_ids: Vec<&str> = backfills.iter().map(|b| b.cipher_id.as_str()).collect();
+        assert_eq!(
+            backfill_ids,
+            vec!["c-rakuten-card", "c-mufg-trust"],
+            "already-existing services must never be duplicated in backfill plans while distinct institutions remain eligible"
+        );
+    }
+
+    #[test]
+    fn excludes_private_ips_api_tokens_and_local_env_names_from_vault_linking_and_backfill() {
+        let existing = vec![
+            mk_service(1, "PayPay", Some("https://paypay.ne.jp"), "payment"),
+            mk_service(2, "三井住友銀行", Some("https://smbc.co.jp"), "bank"),
+        ];
+
+        let vault_items = vec![
+            mk_vault_item("c-lan-http", "自宅ルーター", "http://192.168.1.1/admin"),
+            mk_vault_item("c-lan-bare", "PayPay 検証機", "192.168.10.20:8080"),
+            mk_vault_item("c-ten-net", "社内管理", "http://10.0.0.5:3000"),
+            mk_vault_item("c-172-net", "ラボ機器", "http://172.16.0.10/"),
+            mk_vault_item("c-cgnat", "Tailscale Node", "http://100.64.0.1:5000"),
+            mk_vault_item(
+                "c-localhost",
+                "Localhost Bank",
+                "http://localhost:8080/login",
+            ),
+            mk_vault_item("c-ipv6-loop", "Local IPv6", "http://[::1]:8080/"),
+            mk_vault_item("c-mdns", "NAS", "https://homeserver.local/"),
+            ServiceLedgerVaultItem {
+                cipher_id: "c-aws-key".to_owned(),
+                name: "AWS_ACCESS_KEY_ID".to_owned(),
+                uris: Vec::new(),
+                url: String::new(),
+            },
+            ServiceLedgerVaultItem {
+                cipher_id: "c-paypay-token".to_owned(),
+                name: "PAYPAY_API_TOKEN".to_owned(),
+                uris: Vec::new(),
+                url: String::new(),
+            },
+            ServiceLedgerVaultItem {
+                cipher_id: "c-smbc-key".to_owned(),
+                name: "SMBC_API_KEY".to_owned(),
+                uris: vec!["https://smbc.co.jp".to_owned()],
+                url: String::new(),
+            },
+            ServiceLedgerVaultItem {
+                cipher_id: "c-lower-token".to_owned(),
+                name: "paypay_webhook_token".to_owned(),
+                uris: Vec::new(),
+                url: String::new(),
+            },
+            ServiceLedgerVaultItem {
+                cipher_id: "c-jp-token".to_owned(),
+                name: "PayPay APIキー".to_owned(),
+                uris: vec!["https://paypay.ne.jp".to_owned()],
+                url: String::new(),
+            },
+            ServiceLedgerVaultItem {
+                cipher_id: "c-local-name".to_owned(),
+                name: "192.168.1.50 銀行テスト".to_owned(),
+                uris: Vec::new(),
+                url: String::new(),
+            },
+            ServiceLedgerVaultItem {
+                cipher_id: "c-env-name".to_owned(),
+                name: "ローカル環境テスト 電力".to_owned(),
+                uris: Vec::new(),
+                url: String::new(),
+            },
+        ];
+
+        assert!(
+            plan_existing_service_vault_links(&existing, &vault_items).is_empty(),
+            "private IPs, API tokens, and local env names must never link to existing services"
+        );
+        assert!(
+            plan_vault_major_service_backfills(&existing, &vault_items).is_empty(),
+            "private IPs, API tokens, and local env names must never be backfilled into service-ledger"
         );
     }
 }

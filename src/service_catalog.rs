@@ -188,6 +188,7 @@ const UNAMBIGUOUS_SECURITIES_DOMAINS: &[&str] = &[
     "rakuten-sec.co.jp",
     "monex.co.jp",
     "kabu.com",
+    "kabu.co.jp",
     "marusan-sec.co.jp",
     "03trade.com",
     "nomura.co.jp",
@@ -219,6 +220,7 @@ const UNAMBIGUOUS_CREDIT_CARD_DOMAINS: &[&str] = &[
     "americanexpress.com",
     "aexp.com",
     "saisoncard.co.jp",
+    "saisonid.com",
     "a-q-f.com",
     "d-card.jp",
     "dccard.co.jp",
@@ -226,6 +228,7 @@ const UNAMBIGUOUS_CREDIT_CARD_DOMAINS: &[&str] = &[
     "mufgcard.com",
     "nicos.co.jp",
     "aeoncredit.co.jp",
+    "aeonsquare.net",
     "paypay-card.co.jp",
     "viewcard.co.jp",
     "viewsnet.jp",
@@ -241,6 +244,7 @@ const UNAMBIGUOUS_CREDIT_CARD_DOMAINS: &[&str] = &[
     "kddi-fs.com",
     "aplus.co.jp",
     "pocketcard.co.jp",
+    "recruit-card.jp",
 ];
 
 const UNAMBIGUOUS_PAYMENT_DOMAINS: &[&str] = &[
@@ -270,14 +274,20 @@ const UNAMBIGUOUS_PAYMENT_DOMAINS: &[&str] = &[
     "smile-etc.jp",
     "etc-meisai.jp",
     "go-etc.jp",
+    "pitapa.com",
+    "pokepay.jp",
+    "bitcash.co.jp",
 ];
 
 const UNAMBIGUOUS_INSURANCE_DOMAINS: &[&str] = &[
     "lifenet-seimei.co.jp",
     "sbi-sonpo.co.jp",
+    "sbisonpo.co.jp",
     "sonysonpo.co.jp",
     "sonylife.co.jp",
     "tokiomarine-nichido.co.jp",
+    "tmnf.jp",
+    "taiyo-seimei.co.jp",
     "sompo-japan.co.jp",
     "ms-ins.com",
     "aioinissaydowa.co.jp",
@@ -319,10 +329,14 @@ const UNAMBIGUOUS_UTILITY_DOMAINS: &[&str] = &[
     "rikuden.co.jp",
     "okiden.co.jp",
     "symenergy.co.jp",
+    "symenergy.net",
     "octopusenergy.co.jp",
     "looop-denki.com",
     "eneos-denki.jp",
+    "ouchi-eneos.jp",
     "eneos.co.jp",
+    "tabal.jp",
+    "ruum.me",
     "cded.jp",
     "lemon-gas.co.jp",
     "nichigas.co.jp",
@@ -611,13 +625,22 @@ const CONGLOMERATE_FALLBACK_DOMAINS: &[(&str, ServiceCategory)] = &[
 const CANONICAL_DOMAIN_NAMES: &[(&str, &str)] = &[
     ("aeonbank.co.jp", "イオン銀行"),
     ("kabu.com", "三菱UFJ eスマート証券"),
+    ("kabu.co.jp", "三菱UFJ eスマート証券"),
     ("marusan-sec.co.jp", "丸三証券"),
     ("03trade.com", "丸三証券"),
     ("dccard.co.jp", "DCカード"),
     ("cr.mufg.jp", "三菱UFJニコス"),
     ("symenergy.co.jp", "シン・エナジー"),
+    ("symenergy.net", "シン・エナジー"),
+    ("tabal.jp", "NTTファイナンス Tabal"),
+    ("eneos-denki.jp", "ENEOSでんき"),
+    ("ouchi-eneos.jp", "ENEOSでんき"),
+    ("ruum.me", "ガスパル"),
     ("smile-etc.jp", "ETCマイレージ"),
     ("etc-meisai.jp", "ETC利用照会サービス"),
+    ("pitapa.com", "PiTaPa倶楽部"),
+    ("pokepay.jp", "Pokepay"),
+    ("bitcash.co.jp", "ビットキャッシュメンバーズ"),
     ("jp-bank.japanpost.jp", "ゆうちょ銀行"),
     ("sbishinseibank.co.jp", "SBI新生銀行"),
     ("shinseibank.com", "SBI新生銀行"),
@@ -626,7 +649,16 @@ const CANONICAL_DOMAIN_NAMES: &[(&str, &str)] = &[
     ("lawsonbank.jp", "ローソン銀行"),
     ("gmo-aozora.com", "GMOあおぞらネット銀行"),
     ("paypay-card.co.jp", "PayPayカード"),
+    ("saisoncard.co.jp", "セゾンカード"),
+    ("saisonid.com", "セゾンカード"),
+    ("recruit-card.jp", "リクルートカード"),
     ("aeoncredit.co.jp", "イオンカード"),
+    ("aeonsquare.net", "イオンスクエアメンバー"),
+    ("sbi-sonpo.co.jp", "SBI損保"),
+    ("sbisonpo.co.jp", "SBI損保"),
+    ("tokiomarine-nichido.co.jp", "東京海上日動"),
+    ("tmnf.jp", "東京海上日動"),
+    ("taiyo-seimei.co.jp", "太陽生命"),
     ("viewcard.co.jp", "ビューカード"),
     ("viewsnet.jp", "ビューカード"),
     ("orico.co.jp", "オリコカード"),
@@ -1216,6 +1248,16 @@ pub struct ServiceReclassifyPlan {
     pub to_category: ServiceCategory,
 }
 
+fn primary_service_url(svc: &ServiceLedgerRecord) -> Option<&str> {
+    svc.website_url.as_deref().or_else(|| {
+        svc.vault_links
+            .iter()
+            .flat_map(|link| link.uris.iter())
+            .map(String::as_str)
+            .find(|u| extract_host(u).is_some())
+    })
+}
+
 /// Plans idempotent category updates for existing `service-ledger` records currently classified as `other`.
 /// Already-classified records (`category != "other"`) are never overwritten.
 #[must_use]
@@ -1228,13 +1270,7 @@ pub fn plan_service_reclassifications(
         if current != ServiceCategory::Other {
             continue;
         }
-        let fallback_url = svc.website_url.as_deref().or_else(|| {
-            svc.vault_links
-                .iter()
-                .flat_map(|link| link.uris.iter())
-                .map(String::as_str)
-                .find(|u| extract_host(u).is_some())
-        });
+        let fallback_url = primary_service_url(svc);
         let inferred = infer_service_category(&svc.name, fallback_url, None, None);
         if inferred != ServiceCategory::Other {
             plans.push(ServiceReclassifyPlan {
@@ -1293,6 +1329,7 @@ fn vault_item_matches_existing(
 ) -> bool {
     let target_name_lower = clean_name.trim().to_lowercase();
     let target_canonical_lower = canonical_name.map(|n| n.trim().to_lowercase());
+    let target_canonical_norm = canonical_name.map(normalize_entity_key);
     let target_norm = normalize_entity_key(clean_name);
     let target_inst_key = canonical_institution_key(clean_name, website_url, category);
 
@@ -1307,22 +1344,37 @@ fn vault_item_matches_existing(
         {
             return true;
         }
-        if !target_norm.is_empty() && normalize_entity_key(&svc.name) == target_norm {
+        let existing_norm = normalize_entity_key(&svc.name);
+        if !target_norm.is_empty() && existing_norm == target_norm {
             return true;
         }
+        if let Some(ref tcn) = target_canonical_norm
+            && !tcn.is_empty()
+            && existing_norm == *tcn
+        {
+            return true;
+        }
+        let existing_url = primary_service_url(svc);
+        let existing_host = existing_url.and_then(extract_host);
         if let (Some(rd), Some(existing_rd)) = (
             root_domain,
-            svc.website_url
-                .as_deref()
-                .and_then(extract_host)
-                .and_then(|h| extract_root_domain(&h)),
+            existing_host.as_deref().and_then(extract_root_domain),
         ) && rd == existing_rd
         {
             return true;
         }
+        if let (Some(tc), Some(ec)) = (
+            target_canonical_lower.as_deref(),
+            existing_host
+                .as_deref()
+                .and_then(canonical_name_for_domain)
+                .map(|n| n.trim().to_lowercase()),
+        ) && tc == ec
+        {
+            return true;
+        }
         if let Some(tk) = target_inst_key
-            && canonical_institution_key(&svc.name, svc.website_url.as_deref(), category)
-                == Some(tk)
+            && canonical_institution_key(&svc.name, existing_url, category) == Some(tk)
         {
             return true;
         }
@@ -1360,6 +1412,49 @@ fn should_prefer_canonical_name(raw_name: &str, host: Option<&str>) -> bool {
     false
 }
 
+#[derive(Default)]
+struct PlannedVaultDedup {
+    domains: HashSet<String>,
+    names: HashSet<String>,
+    canonicals: HashSet<String>,
+    inst_keys: HashSet<&'static str>,
+}
+
+impl PlannedVaultDedup {
+    fn try_claim(
+        &mut self,
+        root_domain: Option<String>,
+        norm_name: String,
+        canonical_key: Option<String>,
+        inst_key: Option<&'static str>,
+    ) -> bool {
+        if root_domain
+            .as_ref()
+            .is_some_and(|rd| self.domains.contains(rd))
+            || (!norm_name.is_empty() && self.names.contains(&norm_name))
+            || canonical_key
+                .as_ref()
+                .is_some_and(|ck| self.canonicals.contains(ck))
+            || inst_key.is_some_and(|ik| self.inst_keys.contains(&ik))
+        {
+            return false;
+        }
+        if let Some(rd) = root_domain {
+            self.domains.insert(rd);
+        }
+        if !norm_name.is_empty() {
+            self.names.insert(norm_name);
+        }
+        if let Some(ck) = canonical_key {
+            self.canonicals.insert(ck);
+        }
+        if let Some(ik) = inst_key {
+            self.inst_keys.insert(ik);
+        }
+        true
+    }
+}
+
 /// Selects unlinked major services from `service-ledger`'s Vaultwarden sync cache for safe,
 /// idempotent backfill registration. Skips already-linked ciphers, existing services, private/LAN
 /// hosts, personal email relays, and unknown/non-major logins.
@@ -1373,8 +1468,7 @@ pub fn plan_vault_major_service_backfills(
         .flat_map(|svc| svc.vault_links.iter().map(|link| link.cipher_id.as_str()))
         .collect();
 
-    let mut planned_domains: HashSet<String> = HashSet::new();
-    let mut planned_names: HashSet<String> = HashSet::new();
+    let mut dedup = PlannedVaultDedup::default();
     let mut plans = Vec::new();
 
     for item in vault_items {
@@ -1436,17 +1530,18 @@ pub fn plan_vault_major_service_backfills(
             continue;
         }
 
+        let inst_key = canonical_institution_key(&clean_name, public_origin.as_deref(), category);
+        let canonical_key = canonical_name
+            .as_deref()
+            .map(normalize_entity_key)
+            .filter(|k| !k.is_empty());
+
         let final_name = match canonical_name {
             Some(canon) if should_prefer_canonical_name(&clean_name, host.as_deref()) => canon,
             _ => clean_name,
         };
         let norm_final_name = normalize_entity_key(&final_name);
-        if let Some(ref rd) = root_domain
-            && !planned_domains.insert(rd.clone())
-        {
-            continue;
-        }
-        if !norm_final_name.is_empty() && !planned_names.insert(norm_final_name) {
+        if !dedup.try_claim(root_domain, norm_final_name, canonical_key, inst_key) {
             continue;
         }
 
@@ -1593,7 +1688,7 @@ const SECURITIES_INSTITUTION_RULES: &[InstitutionRule] = &[
     ),
     (
         "kabu_sec",
-        &["kabu.com"],
+        &["kabu.com", "kabu.co.jp"],
         &[
             "auカブコム証券",
             "カブコム",
@@ -1644,7 +1739,7 @@ const CARD_INSTITUTION_RULES: &[InstitutionRule] = &[
     ),
     (
         "saison_card",
-        &["saisoncard.co.jp", "a-q-f.com"],
+        &["saisoncard.co.jp", "saisonid.com", "a-q-f.com"],
         &["セゾンカード", "セゾン"],
     ),
     ("d_card", &["d-card.jp"], &["dカード"]),
@@ -1653,7 +1748,11 @@ const CARD_INSTITUTION_RULES: &[InstitutionRule] = &[
         &["dccard.co.jp", "cr.mufg.jp", "mufgcard.com", "nicos.co.jp"],
         &["dcカード", "三菱ufjニコス", "mufgカード", "ニコス"],
     ),
-    ("aeon_card", &["aeoncredit.co.jp"], &["イオンカード"]),
+    (
+        "aeon_card",
+        &["aeoncredit.co.jp", "aeonsquare.net"],
+        &["イオンカード"],
+    ),
     ("paypay_card", &["paypay-card.co.jp"], &["paypayカード"]),
     (
         "view_card",
@@ -1669,6 +1768,7 @@ const CARD_INSTITUTION_RULES: &[InstitutionRule] = &[
     ("life_card", &["lifecard.co.jp"], &["ライフカード"]),
     ("aupay_card", &["kddi-fs.com"], &["aupayカード"]),
     ("diners_card", &["diners.co.jp"], &["ダイナース"]),
+    ("recruit_card", &["recruit-card.jp"], &["リクルートカード"]),
 ];
 
 /// Maps known Japanese/global financial institutions to a canonical key scoped by account kind.
@@ -1719,13 +1819,7 @@ fn service_matches_account(
         return false;
     }
 
-    let svc_url = svc.website_url.as_deref().or_else(|| {
-        svc.vault_links
-            .iter()
-            .flat_map(|l| l.uris.iter())
-            .map(String::as_str)
-            .find(|u| extract_host(u).is_some())
-    });
+    let svc_url = primary_service_url(svc);
 
     let svc_key = canonical_institution_key(&svc.name, svc_url, svc_cat);
     let acc_key = account
@@ -2366,6 +2460,176 @@ mod tests {
                 ("DCカード", "credit_card"),
             ],
             "unregistered candidates sorted by kind then name"
+        );
+    }
+
+    const PRODUCTION_DOMAIN_ALIAS_CASES: &[CategoryCase] = &[
+        // Securities
+        (
+            "Login",
+            Some("https://s20.kabu.co.jp/members/"),
+            None,
+            None,
+            ServiceCategory::Securities,
+        ),
+        // Utility
+        (
+            "SymEnergy",
+            Some("https://www.symenergy.net/login"),
+            None,
+            None,
+            ServiceCategory::Utility,
+        ),
+        (
+            "Tabal",
+            Some("https://www.tabal.jp/"),
+            None,
+            None,
+            ServiceCategory::Utility,
+        ),
+        (
+            "ENEOS",
+            Some("https://ouchi-eneos.jp/"),
+            None,
+            None,
+            ServiceCategory::Utility,
+        ),
+        (
+            "ruum",
+            Some("https://ruum.me/"),
+            None,
+            None,
+            ServiceCategory::Utility,
+        ),
+        // Credit card
+        (
+            "Saison ID",
+            Some("https://www.saisonid.com/"),
+            None,
+            None,
+            ServiceCategory::CreditCard,
+        ),
+        (
+            "Recruit",
+            Some("https://recruit-card.jp/"),
+            None,
+            None,
+            ServiceCategory::CreditCard,
+        ),
+        (
+            "AEON Square",
+            Some("https://www.aeonsquare.net/"),
+            None,
+            None,
+            ServiceCategory::CreditCard,
+        ),
+        // Insurance
+        (
+            "SBI",
+            Some("https://www.sbisonpo.co.jp/"),
+            None,
+            None,
+            ServiceCategory::Insurance,
+        ),
+        (
+            "TMNF",
+            Some("https://www.tmnf.jp/"),
+            None,
+            None,
+            ServiceCategory::Insurance,
+        ),
+        (
+            "Taiyo",
+            Some("https://www.taiyo-seimei.co.jp/"),
+            None,
+            None,
+            ServiceCategory::Insurance,
+        ),
+        // Payment
+        (
+            "PiTaPa",
+            Some("https://www.pitapa.com/"),
+            None,
+            None,
+            ServiceCategory::Payment,
+        ),
+        (
+            "Pokepay",
+            Some("https://pokepay.jp/"),
+            None,
+            None,
+            ServiceCategory::Payment,
+        ),
+        (
+            "BitCash",
+            Some("https://bitcash.co.jp/"),
+            None,
+            None,
+            ServiceCategory::Payment,
+        ),
+    ];
+
+    #[test]
+    fn infers_production_vaultwarden_domain_aliases_and_categories() {
+        assert_category_cases(PRODUCTION_DOMAIN_ALIAS_CASES);
+
+        assert_eq!(
+            canonical_name_for_domain("s20.kabu.co.jp"),
+            Some("三菱UFJ eスマート証券"),
+            "kabu.co.jp must map to 三菱UFJ eスマート証券"
+        );
+        assert_eq!(
+            canonical_name_for_domain("www.symenergy.net"),
+            Some("シン・エナジー"),
+            "symenergy.net must map to シン・エナジー"
+        );
+        assert_eq!(
+            canonical_name_for_domain("www.saisonid.com"),
+            Some("セゾンカード"),
+            "saisonid.com must map to セゾンカード"
+        );
+    }
+
+    #[test]
+    fn vault_backfill_deduplicates_alias_domains_and_selects_unregistered_tabal() {
+        let existing = vec![
+            mk_service(1, "auカブコム証券", Some("https://kabu.com"), "securities"),
+            mk_service(2, "SymEnergy", Some("https://symenergy.co.jp"), "utility"),
+            mk_service(
+                3,
+                "Netアンサー",
+                Some("https://www.saisoncard.co.jp"),
+                "credit_card",
+            ),
+        ];
+
+        let vault_items = vec![
+            mk_vault_item(
+                "c-kabu-cojp",
+                "s20.kabu.co.jp",
+                "https://s20.kabu.co.jp/login",
+            ),
+            mk_vault_item(
+                "c-sym-net",
+                "SymEnergy Login",
+                "https://www.symenergy.net/mypage",
+            ),
+            mk_vault_item("c-saison-id", "Saison ID", "https://www.saisonid.com/"),
+            mk_vault_item("c-tabal", "tabal.jp", "https://www.tabal.jp/login"),
+        ];
+
+        let plans = plan_vault_major_service_backfills(&existing, &vault_items);
+        assert_eq!(
+            plans.len(),
+            1,
+            "alias domains for kabu/symenergy/saison must be deduplicated, leaving only tabal.jp"
+        );
+        assert_eq!(plans[0].cipher_id, "c-tabal");
+        assert_eq!(plans[0].category, ServiceCategory::Utility);
+        assert_eq!(plans[0].service_name, "NTTファイナンス Tabal");
+        assert_eq!(
+            plans[0].website_url.as_deref(),
+            Some("https://www.tabal.jp")
         );
     }
 }

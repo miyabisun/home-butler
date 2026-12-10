@@ -183,6 +183,23 @@ async fn handle_mock_llm(
             "summary": "ポイントを進呈いたしました。",
             "amount_masked": false
         })
+    } else if user_content.contains("LLMメンテ誤判定テスト") {
+        // Deliberately return important_notice for a maintenance/outage notice to verify post-LLM demotion.
+        json!({
+            "kind": "important_notice",
+            "title": "臨時システムメンテナンスに伴う振込サービス一時停止のお知らせ",
+            "due_date": "2026-05-17",
+            "summary": "計画メンテナンスのためサービスを一時停止します。",
+            "amount_masked": false
+        })
+    } else if user_content.contains("LLM個人不正アクセス検知") {
+        json!({
+            "kind": "important_notice",
+            "title": "不正アクセス検知に伴う口座確認のお願い",
+            "due_date": "2026-05-20",
+            "summary": "お客さま口座への不正ログインが検知されました。パスワード変更と確認手続きが必要です。",
+            "amount_masked": false
+        })
     } else {
         json!({
             "kind": "ignore",
@@ -1791,4 +1808,229 @@ async fn important_notice_enriches_todo_with_sender_service_name_for_subject_wit
         "【Acme信託銀行】本人確認手続きのお願い",
         "送信元: Acme信託銀行 (noreply@acme-trust.co.jp)\n",
     );
+}
+
+fn build_broadcast_and_llm_routing_test_emails() -> Vec<(u32, Vec<u8>)> {
+    let fixtures: [(&str, &str, &str, &str); 13] = [
+        (
+            "ignore-jibun-maint@jibunbank.co.jp",
+            "auじぶん銀行 <info@jibunbank.co.jp>",
+            "【auじぶん銀行】臨時システムメンテナンスに伴う振込サービス一時停止のお知らせ",
+            "平素はauじぶん銀行をご利用いただき誠にありがとうございます。\n臨時システムメンテナンスのため、2026/05/17 0:00〜6:00 の間、お振込みサービスのご利用を一時停止いたします。",
+        ),
+        (
+            "ignore-planned-limit@vpass.ne.jp",
+            "三井住友カード <info@vpass.ne.jp>",
+            "【三井住友カード】計画メンテナンスによる一部ご利用制限のお知らせ",
+            "定期システムメンテナンス実施のため、2026/05/24 2:00〜5:00 の間、一部ご利用制限が発生いたします。",
+        ),
+        (
+            "ignore-outage-report@smbc.co.jp",
+            "三井住友銀行 <info@smbc.co.jp>",
+            "【三井住友銀行】システム障害発生および復旧のご報告",
+            "システム障害により一時的にご利用を制限いたしました。現在は復旧しております。",
+        ),
+        (
+            "ignore-vendor-apology@rakuten-card.co.jp",
+            "楽天カード <info@rakuten-card.co.jp>",
+            "【楽天カード】業務委託先への不正アクセスに関するお詫びとご報告",
+            "当社の業務委託先サーバーへの不正アクセスが確認されました。深くお詫び申し上げます。お客さまのお手続きは不要です。",
+        ),
+        (
+            "ignore-phishing-advisory@sbisec.co.jp",
+            "SBI証券 <info@sbisec.co.jp>",
+            "【SBI証券】フィッシング詐欺・不正アクセスにご注意ください",
+            "当社を装ったフィッシングメールおよび不正アクセス被害が増加しています。不審なURLは開かないようご注意ください。",
+        ),
+        (
+            "llm-ignore-context@jibunbank.co.jp",
+            "auじぶん銀行 <info@jibunbank.co.jp>",
+            "【auじぶん銀行】一部お取引の一時停止について",
+            "2026/05/21 2:00〜4:00 の間、システム変更作業のため一部お取引を停止いたします。",
+        ),
+        (
+            "llm-demote-maint@unverified-bank.example.jp",
+            "Notice <info@unverified-bank.example.jp>",
+            "重要なお知らせ（LLMメンテ誤判定テスト）",
+            "2026/05/17 0:00〜6:00 の間、システム変更を行います。",
+        ),
+        (
+            "llm-action-unauth@smbc.co.jp",
+            "三井住友銀行 <info@smbc.co.jp>",
+            "【三井住友銀行】不正アクセスに関するご連絡（LLM個人不正アクセス検知）",
+            "通常と異なる環境からのアクセスを確認しました。お客さまご本人による利用かご確認ください。",
+        ),
+        (
+            "reg-debit-fail@vpass.ne.jp",
+            "三井住友カード <info@vpass.ne.jp>",
+            "【三井住友カード】口座引落不能のご連絡",
+            "ご指定口座からの引き落としができませんでした。2026/05/20 までにご入金ください。",
+        ),
+        (
+            "reg-shortfall@jibunbank.co.jp",
+            "auじぶん銀行 <info@jibunbank.co.jp>",
+            "【auじぶん銀行】残高不足エラーのお知らせ",
+            "残高不足のためお引き落としができませんでした。2026/05/18 までにご入金ください。",
+        ),
+        (
+            "reg-overdue@vpass.ne.jp",
+            "三井住友カード <info@vpass.ne.jp>",
+            "【三井住友カード】お支払い遅延・督促のご連絡",
+            "期日までにお支払いが確認できませんでした。2026/05/19 までにお振込みください。",
+        ),
+        (
+            "reg-card-suspend@jcb.co.jp",
+            "JCBカード <info@jcb.co.jp>",
+            "【JCBカード】カード利用停止のお知らせ",
+            "不正利用検知によりカードのご利用を一時停止いたしました。2026/05/15 までに確認手続きを行ってください。",
+        ),
+        (
+            "reg-kyc@sbisec.co.jp",
+            "SBI証券 <info@sbisec.co.jp>",
+            "【SBI証券】本人確認手続きのお願い",
+            "2026/05/31 までに本人確認書類のご提出をお願いいたします。",
+        ),
+    ];
+    fixtures
+        .into_iter()
+        .enumerate()
+        .map(|(i, (id, from, subj, body))| {
+            (
+                u32::try_from(i + 1).expect("uid fits u32"),
+                plain_mail(id, from, subj, body),
+            )
+        })
+        .collect()
+}
+
+fn assert_broadcast_and_llm_routing_results(
+    ds: &SharedDownstream,
+    store: &Store,
+    event_ids: &[i64],
+) {
+    {
+        let st = ds.lock().unwrap();
+        let gmail_todo_keys: Vec<&str> = st
+            .todos
+            .iter()
+            .filter_map(|t| t.get("external_key").and_then(Value::as_str))
+            .filter(|k| k.starts_with("gmail:msg:"))
+            .collect();
+        assert_eq!(
+            gmail_todo_keys,
+            vec![
+                "gmail:msg:llm-action-unauth@smbc.co.jp",
+                "gmail:msg:reg-debit-fail@vpass.ne.jp",
+                "gmail:msg:reg-shortfall@jibunbank.co.jp",
+                "gmail:msg:reg-overdue@vpass.ne.jp",
+                "gmail:msg:reg-card-suspend@jcb.co.jp",
+                "gmail:msg:reg-kyc@sbisec.co.jp",
+            ],
+            "broadcast maintenance/outage/apology/advisory and demoted LLM notices must not create ToDos"
+        );
+        assert_eq!(
+            st.llm_requests.len(),
+            3,
+            "the 3 context-dependent / unverified emails must delegate to LLM while broadcast notices stay deterministic"
+        );
+        let system_prompt = st.llm_requests[0]
+            .pointer("/messages/0/content")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(
+            system_prompt.contains("maintenance")
+                && system_prompt.contains("outage")
+                && system_prompt.contains("apology")
+                && system_prompt.contains("phishing"),
+            "LLM system prompt must explicitly describe broadcast ignore criteria"
+        );
+    }
+
+    assert!(
+        store
+            .list_stale_accounts()
+            .expect("list stale accounts")
+            .is_empty(),
+        "bank transfer maintenance notice must not be misclassified as BankMovement / stale_balance"
+    );
+
+    let saved: Vec<_> = event_ids
+        .iter()
+        .filter_map(|&eid| {
+            store
+                .get_gmail_message_by_event_id(eid)
+                .expect("load saved gmail message")
+        })
+        .collect();
+    for (msg_id, expected_source) in [
+        ("ignore-jibun-maint@jibunbank.co.jp", "deterministic"),
+        ("ignore-planned-limit@vpass.ne.jp", "deterministic"),
+        ("ignore-outage-report@smbc.co.jp", "deterministic"),
+        ("ignore-vendor-apology@rakuten-card.co.jp", "deterministic"),
+        ("ignore-phishing-advisory@sbisec.co.jp", "deterministic"),
+        ("llm-ignore-context@jibunbank.co.jp", "llm"),
+        ("llm-demote-maint@unverified-bank.example.jp", "llm"),
+    ] {
+        let rec = saved
+            .iter()
+            .find(|m| m.message_id == msg_id)
+            .expect("saved ignored gmail message");
+        assert_eq!(
+            rec.classification_kind, "ignore",
+            "{msg_id} must be stored as ignore"
+        );
+        assert_eq!(
+            rec.classification_source, expected_source,
+            "{msg_id} classification_source mismatch"
+        );
+    }
+    let llm_action = saved
+        .iter()
+        .find(|m| m.message_id == "llm-action-unauth@smbc.co.jp")
+        .expect("saved llm personal anomaly");
+    assert_eq!(
+        llm_action.classification_kind, "important_notice",
+        "context-dependent personal anomaly classified by LLM must remain important_notice"
+    );
+    assert_eq!(
+        llm_action.classification_source, "llm",
+        "context-dependent personal anomaly must be classified via LLM"
+    );
+}
+
+#[tokio::test]
+async fn gmail_broadcast_maintenance_apology_advisory_and_llm_context_routing() {
+    let (base_url, ds) = start_mock_downstream().await;
+    let imap_messages = Arc::new(Mutex::new(build_broadcast_and_llm_routing_test_emails()));
+    let imap_addr = start_mock_imap_server(Arc::clone(&imap_messages), 9103).await;
+
+    let store = Arc::new(Store::open_in_memory().expect("in-memory db"));
+    let cfg = Config {
+        money_ledger_url: Some(base_url.clone()),
+        todo_list_url: Some(base_url.clone()),
+        shoebox_url: Some(base_url.clone()),
+        gmail_imap_host: imap_addr.clone(),
+        gmail_user: Some("test@gmail.com".to_owned()),
+        gmail_app_password: Some("test-app-pw".to_owned()),
+        llm_api_base: Some(format!("{base_url}/v1")),
+        ..Config::default()
+    };
+    let fixed_now = parse_timestamp_or_date("2026-05-10T02:00:00Z").unwrap();
+    let orch = Orchestrator::with_clock(
+        Arc::clone(&store),
+        cfg,
+        Arc::new(NoopQuotes),
+        Arc::new(move || fixed_now),
+    )
+    .expect("orchestrator")
+    .with_gmail_fetcher(Arc::new(ImapGmailFetcher::new_plain(
+        imap_addr,
+        "test@gmail.com".to_owned(),
+        "test-app-pw".to_owned(),
+    )));
+
+    let sync = orch.sync_gmail().await.expect("gmail sync must succeed");
+    assert_eq!(sync.processed, 13, "all 13 emails must be processed");
+    assert_eq!(sync.failed, 0, "no routing failures expected");
+    assert_broadcast_and_llm_routing_results(&ds, &store, &sync.event_ids);
 }
